@@ -24,15 +24,21 @@ final class AppModel: ObservableObject {
     private let profiles = ProfileStore()
     private let runner = MacroRunner()
     private let herdrProvider = HerdrCoreProvider()
+    private let selectedProfileDefaultsKey = "ShortDock.selectedProfileName"
     private var herdrMonitoringStarted = false
     private var currentRadarFrame = AgentRadarFrame.empty
     private var displayedRadarFrames: [LCDArtworkSlot: AgentRadarFrame] = [:]
+    private var pageTransitions = LCDPageTransitionCoordinator()
     private var radarBenchmarkTask: Task<Void, Never>?
     private var radarBenchmarkSlot: LCDArtworkSlot?
 
     init() {
         let initialNames = profiles.names()
-        if let initialName = initialNames.first, let initial = profiles.load(named: initialName) {
+        let preferredName = UserDefaults.standard.string(forKey: selectedProfileDefaultsKey)
+        if let preferredName, let preferred = profiles.load(named: preferredName) {
+            profile = preferred
+            profileNames = initialNames
+        } else if let initialName = initialNames.first, let initial = profiles.load(named: initialName) {
             profile = initial
             profileNames = initialNames
         } else {
@@ -41,6 +47,7 @@ final class AppModel: ObservableObject {
             profile = starter
             profileNames = profiles.names()
         }
+        UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
 
         runner.onStatus = { [weak self] text in self?.activity = text }
         runner.onShellRunningChanged = { [weak self] running in self?.shellCommandRunning = running }
@@ -49,22 +56,39 @@ final class AppModel: ObservableObject {
             let control = self.profile.control(id)
             let radarSlot = self.radarSlot(for: id)
             let visibleRadarFrame = radarSlot == nil ? nil : self.currentRadarFrame
+            if let pageID = self.profile.pageID(for: id, action: control.action) {
+                self.setActivePage(pageID)
+                return
+            }
             switch control.action {
-            case .previousPage:
+            case .previousPage where id.hasPrefix("button"):
                 self.movePage(by: -1)
-            case .nextPage:
+                return
+            case .nextPage where id.hasPrefix("button"):
                 self.movePage(by: 1)
+                return
             default:
-                self.runner.run(control) { [weak self] dispatched in
-                    guard dispatched, let self, let radarSlot, let visibleRadarFrame,
-                          self.profile.id == radarSlot.profileID,
-                          self.profile.activePageID == radarSlot.pageID else { return }
-                    self.agentRadar.acknowledgeVisibleActionable(in: visibleRadarFrame)
-                    self.refreshRadarPresentation()
-                }
+                break
+            }
+            if PadPage.isLCDKey(id), !self.pageTransitions.isReady(
+                profileID: self.profile.id,
+                pageID: self.profile.activePageID
+            ) { return }
+            self.runner.run(control) { [weak self] dispatched in
+                guard dispatched, let self, let radarSlot, let visibleRadarFrame,
+                      self.profile.id == radarSlot.profileID,
+                      self.profile.activePageID == radarSlot.pageID else { return }
+                self.agentRadar.acknowledgeVisibleActionable(in: visibleRadarFrame)
+                self.refreshRadarPresentation()
             }
         }
         device.onConnected = { [weak self] in self?.syncConfiguredImages() }
+        device.onDisconnected = { [weak self] in
+            guard let self else { return }
+            self.pageTransitions.disconnect()
+            self.displayedRadarFrames.removeAll()
+            self.cancelRadarAnimationBenchmark()
+        }
         herdrProvider.onUpdate = { [weak self] update in
             // Herdr delivers a sequence-ordered stream on one serial queue. Keep
             // that order when handing state changes to the main actor as well.
@@ -130,6 +154,7 @@ final class AppModel: ObservableObject {
     func startRadarAnimationBenchmark(fps: Int) {
         guard !radarBenchmarkRunning, [2, 4, 6, 8].contains(fps),
               let slot = radarSlot(for: selectedControlID), device.isConnected,
+              pageTransitions.isReady(for: slot),
               let key = Int(slot.keyID.dropFirst(3)) else {
             radarBenchmarkStatus = "Connect the N3 and enable Agent Radar on an LCD key first"
             return
@@ -241,20 +266,10 @@ final class AppModel: ObservableObject {
         syncConfiguredImages()
     }
 
-    func addPage() {
-        cancelRadarAnimationBenchmark()
-        _ = profile.addPage()
-        selectedControlID = "key1"
+    func renamePage(_ pageID: String, to name: String) {
+        guard let index = profile.visiblePages.firstIndex(where: { $0.id == pageID }) else { return }
+        profile.pages[index].name = name
         persist()
-        syncConfiguredImages()
-    }
-
-    func removePage(_ pageID: String) {
-        guard profile.removePage(pageID) else { return }
-        cancelRadarAnimationBenchmark()
-        selectedControlID = "key1"
-        persist()
-        syncConfiguredImages()
     }
 
     private func movePage(by offset: Int) {
@@ -276,6 +291,7 @@ final class AppModel: ObservableObject {
     func createProfile(named name: String = "Profile") {
         cancelRadarAnimationBenchmark()
         profile = profiles.create(named: name)
+        UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         profileNames = profiles.names()
         selectedControlID = "key1"
         device.setBrightness(profile.brightness)
@@ -288,6 +304,7 @@ final class AppModel: ObservableObject {
         guard let loaded = profiles.load(named: name) else { return }
         cancelRadarAnimationBenchmark()
         profile = loaded
+        UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         selectedControlID = "key1"
         device.setBrightness(profile.brightness)
         ensureAgentRadarMonitoringIfConfigured()
@@ -360,56 +377,54 @@ final class AppModel: ObservableObject {
         let pageID = requestedPageID ?? profile.activePageID
         guard pageID == profile.activePageID,
               let page = profile.pages.first(where: { $0.id == pageID }) else { return }
+
+        let transition = pageTransitions.begin(profileID: profileID, pageID: pageID)
+        device.setLatestArtworkVersion(transition.version)
+        displayedRadarFrames = displayedRadarFrames.filter { $0.key.profileID != profileID }
         refreshRadarPresentationWithoutUpload()
         let radarFrame = currentRadarFrame
-        var images: [(key: Int, bitmap: NSBitmapImageRep, radarSlot: LCDArtworkSlot?)] = []
         var radarSlots: [LCDArtworkSlot: AgentRadarFrame] = [:]
+        var images: [LCDArtworkUpload] = []
         for key in 1...6 {
             let id = "key\(key)"
             let control = profile.control(id, pageID: pageID)
             if control.agentRadarEnabled, !radarFrame.isEmpty {
                 if let bitmap = AgentRadarRenderer.makeBitmap(frame: radarFrame) {
                     let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
-                    images.append((key, bitmap, slot))
+                    images.append(LCDArtworkUpload(key: key, bitmap: bitmap))
                     radarSlots[slot] = radarFrame
                     continue
                 }
             }
-            if let bitmap = baseArtwork(for: key, pageID: pageID) {
-                images.append((key, bitmap, nil))
+            if let bitmap = baseArtwork(for: key, pageID: pageID) ?? KeyArtRenderer.makeBlankBitmap() {
+                images.append(LCDArtworkUpload(key: key, bitmap: bitmap))
             }
         }
 
-        displayedRadarFrames = displayedRadarFrames.filter { $0.key.profileID != profileID || $0.key.pageID != pageID }
-        displayedRadarFrames.merge(radarSlots) { _, new in new }
+        guard images.count == 6 else {
+            _ = pageTransitions.finish(transition, succeeded: false)
+            activity = "Could not prepare all six keys for page \(page.name)"
+            return
+        }
 
-        let imageCount = images.count
-        var completed = 0
-        var failed = 0
-        let finishImage: (Bool) -> Void = { [weak self] succeeded in
-            guard let self else { return }
-            completed += 1
-            if !succeeded { failed += 1 }
-            guard completed == imageCount else { return }
+        let queued = device.uploadArtworkBatch(images, operationVersion: transition.version) { [weak self] succeeded in
+            guard let self, self.pageTransitions.finish(transition, succeeded: succeeded) else { return }
             guard self.profile.id == profileID, self.profile.activePageID == pageID else { return }
-            let sent = imageCount - failed
-            self.activity = failed == 0
-                ? "Synced page \(page.name)"
-                : "Sent \(sent) of \(imageCount) images for \(page.name)"
-        }
-        for image in images {
-            let queued = device.uploadArtwork(image.bitmap, to: image.key) { [weak self] succeeded in
-                if !succeeded, let radarSlot = image.radarSlot {
-                    self?.displayedRadarFrames.removeValue(forKey: radarSlot)
-                }
-                finishImage(succeeded)
-            }
-            if !queued {
-                if let radarSlot = image.radarSlot { displayedRadarFrames.removeValue(forKey: radarSlot) }
-                finishImage(false)
+            if succeeded {
+                self.displayedRadarFrames.merge(radarSlots) { _, new in new }
+                self.activity = "Synced page \(page.name) · HID writes accepted"
+                self.uploadRadarOverlayIfNeeded(self.currentRadarFrame)
+            } else {
+                self.displayedRadarFrames = self.displayedRadarFrames.filter { $0.key.profileID != profileID }
+                self.activity = "Page \(page.name) sync interrupted; LCD actions are paused until sync succeeds"
             }
         }
-        if completed < imageCount { activity = "Sending page \(page.name)…" }
+        if !queued {
+            _ = pageTransitions.finish(transition, succeeded: false)
+            activity = "Page \(page.name) is waiting for a successful device sync"
+        } else {
+            activity = "Syncing page \(page.name)…"
+        }
     }
 
     func openAccessibilitySettings() {
@@ -452,7 +467,8 @@ final class AppModel: ObservableObject {
     }
 
     private func uploadRadarOverlayIfNeeded(_ frame: AgentRadarFrame) {
-        guard device.isConnected else { return }
+        guard device.isConnected,
+              pageTransitions.isReady(profileID: profile.id, pageID: profile.activePageID) else { return }
         for key in 1...6 {
             let id = "key\(key)"
             guard let slot = radarSlot(for: id) else { continue }
@@ -479,12 +495,13 @@ final class AppModel: ObservableObject {
     private func baseArtwork(for key: Int, pageID: String) -> NSBitmapImageRep? {
         let id = "key\(key)"
         let control = profile.control(id, pageID: pageID)
-        let hasConfiguredArt = control.iconFilename != nil
+        let resolvedIconURL = iconURL(for: id, pageID: pageID)
+        let hasConfiguredArt = resolvedIconURL != nil
             || !control.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasConfiguredArt else { return KeyArtRenderer.makeBlankBitmap() }
         return KeyArtRenderer.makeBitmap(
             title: control.title.isEmpty ? "Key \(key)" : control.title,
-            iconURL: iconURL(for: id, pageID: pageID)
+            iconURL: resolvedIconURL
         )
     }
 

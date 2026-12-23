@@ -56,7 +56,7 @@ final class MacroRunner {
         case .none:
             onDispatch(false)
             return
-        case .previousPage, .nextPage:
+        case .previousPage, .nextPage, .pageNavigation:
             onDispatch(false)
             return
         case .shortcut:

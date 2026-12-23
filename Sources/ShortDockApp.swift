@@ -32,14 +32,28 @@ struct MainView: View {
     @State private var showingNewProfile = false
     @State private var newProfileName = "Profile"
     @State private var pendingArtworkSlot: LCDArtworkSlot?
-    @State private var pageToDeleteID: String?
 
     private var selected: ControlProfile { model.control(model.selectedControlID) }
     private var selectedIsLCD: Bool { PadPage.isLCDKey(model.selectedControlID) }
+    private var availableActionKinds: [ActionKind] {
+        ActionKind.allCases.filter { kind in
+            if kind == .pageNavigation { return model.selectedControlID.hasPrefix("button") }
+            if kind == .previousPage || kind == .nextPage { return selected.action == kind }
+            return true
+        }
+    }
     private var previewTitle: String {
         let title = selected.title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty { return String(title.prefix(6)) }
         return selected.action == .none ? "Add action" : selected.action.title
+    }
+    private var selectedPageNavigationDescription: String {
+        guard let pageID = model.profile.pageID(for: model.selectedControlID, action: selected.action),
+              let index = model.profile.visiblePages.firstIndex(where: { $0.id == pageID }) else {
+            return "This physical button is not mapped to a page."
+        }
+        let page = model.profile.visiblePages[index]
+        return "B\(Int(model.selectedControlID.dropFirst(6)) ?? 7) activates \(page.name.isEmpty ? "Page \(index + 1)" : page.name)."
     }
 
     var body: some View {
@@ -73,22 +87,6 @@ struct MainView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Profiles are stored in Application Support/ShortDock.")
-        }
-        .confirmationDialog(
-            "Delete this page?",
-            isPresented: Binding(
-                get: { pageToDeleteID != nil },
-                set: { if !$0 { pageToDeleteID = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("Delete page", role: .destructive) {
-                if let pageToDeleteID { model.removePage(pageToDeleteID) }
-                pageToDeleteID = nil
-            }
-            Button("Cancel", role: .cancel) { pageToDeleteID = nil }
-        } message: {
-            Text("Actions and artwork saved on this page will be removed from the profile.")
         }
         .preferredColorScheme(.dark)
     }
@@ -126,32 +124,43 @@ struct MainView: View {
                 Text("Mirabox N3")
                     .font(.system(size: 17, weight: .semibold, design: .rounded))
                 Spacer(minLength: 8)
-                Picker("Page", selection: Binding(
-                    get: { model.profile.activePageID },
-                    set: { model.setActivePage($0) }
-                )) {
-                    ForEach(model.profile.pages) { page in
-                        Text(page.name).tag(page.id)
+                HStack(spacing: 4) {
+                    ForEach(0..<model.profile.visiblePages.count, id: \.self) { index in
+                        let page = model.profile.visiblePages[index]
+                        if page.id == model.profile.activePageID {
+                            TextField("Page \(index + 1)", text: Binding(
+                                get: { model.profile.pages[index].name },
+                                set: { model.renamePage(page.id, to: $0) }
+                            ))
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .background(Color.cyan.opacity(0.16), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .stroke(Color.cyan.opacity(0.65), lineWidth: 1)
+                            }
+                            .accessibilityLabel("Page \(index + 1) name, active")
+                        } else {
+                            Button {
+                                model.setActivePage(page.id)
+                            } label: {
+                                Text(page.name.isEmpty ? "Page \(index + 1)" : page.name)
+                                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6)
+                                    .frame(maxWidth: .infinity, minHeight: 28)
+                                    .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Activate Page \(index + 1): \(page.name)")
+                        }
                     }
                 }
-                .labelsHidden()
-                .frame(width: 112)
-                .accessibilityLabel("Active page")
-                Button { model.addPage() } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Add page")
-                Button {
-                    pageToDeleteID = model.profile.activePageID
-                } label: {
-                    Image(systemName: "minus")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.profile.pages.count <= 1)
-                .help("Delete current page")
+                .frame(width: 222)
             }
 
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
@@ -233,7 +242,7 @@ struct MainView: View {
                         get: { selected.action },
                         set: { value in model.updateControl(model.selectedControlID) { $0.action = value } }
                     )) {
-                        ForEach(ActionKind.allCases) { kind in Text(kind.title).tag(kind) }
+                        ForEach(availableActionKinds) { kind in Text(kind.title).tag(kind) }
                     }
                     .labelsHidden()
                     .frame(maxWidth: 245)
@@ -335,6 +344,11 @@ struct MainView: View {
             .padding(.top, 5)
         case .previousPage, .nextPage:
             Text("Changes the active LCD page when this control is pressed.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .padding(.top, 5)
+        case .pageNavigation:
+            Text(selectedPageNavigationDescription)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .padding(.top, 5)
@@ -619,6 +633,9 @@ private struct ControlTile: View {
     let onSelect: () -> Void
 
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isEmpty: Bool {
+        trimmedTitle.isEmpty && iconURL == nil && actionKind == .none
+    }
     private var displayTitle: String {
         if !trimmedTitle.isEmpty { return trimmedTitle }
         return actionKind == .none ? "Add action" : actionKind.title
@@ -629,7 +646,7 @@ private struct ControlTile: View {
             VStack(spacing: 5) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(isSelected ? Color.cyan.opacity(0.10) : Color.black.opacity(0.28))
+                        .fill(isEmpty ? Color.black : (isSelected ? Color.cyan.opacity(0.10) : Color.black.opacity(0.28)))
                     if showsAgentRadar, let agentRadarImage {
                         Image(nsImage: agentRadarImage)
                             .resizable()
@@ -640,9 +657,9 @@ private struct ControlTile: View {
                             .resizable()
                             .scaledToFit()
                             .padding(8)
-                    } else {
+                    } else if !isEmpty {
                         VStack(spacing: 7) {
-                            Image(systemName: trimmedTitle.isEmpty && actionKind == .none ? "plus" : "square.fill")
+                            Image(systemName: "square.fill")
                                 .font(.system(size: 20, weight: .medium))
                                 .foregroundStyle(isSelected ? Color.cyan : Color.cyan.opacity(0.8))
                             Text(displayTitle)

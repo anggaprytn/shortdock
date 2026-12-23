@@ -14,7 +14,8 @@ ShortDock uses macOS AppKit, SwiftUI, and HID APIs. It has no third-party runtim
 
 ## Capabilities
 
-- Configure six LCD keys with custom images or generated text art.
+- Configure three pages of six LCD keys with custom actions, images, and text art.
+- Map B7–B9 to their matching pages or keep their existing custom actions; rotary mappings stay global.
 - Assign keyboard shortcuts, app launches, or bounded shell commands to controls.
 - Adjust display brightness and keep local profiles in `~/Library/Application Support/ShortDock/Profiles`.
 - Run in the menu bar, detect reconnects, and continue macros while the app is open.

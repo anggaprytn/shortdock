@@ -7,6 +7,7 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
     case shellCommand
     case previousPage
     case nextPage
+    case pageNavigation
 
     var id: String { rawValue }
 
@@ -18,6 +19,7 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
         case .shellCommand: return "Run a shell command"
         case .previousPage: return "Previous page"
         case .nextPage: return "Next page"
+        case .pageNavigation: return "Activate its page"
         }
     }
 }
@@ -118,22 +120,38 @@ struct PadProfile: Codable, Equatable, Identifiable {
 
     var id: String { name }
 
+    static let pageIDs = ["page1", "page2", "page3"]
+
     init(name: String, brightness: Int, controls: [String: ControlProfile], pages: [PadPage]? = nil, activePageID: String? = nil) {
         self.name = name
         self.brightness = brightness
 
+        let legacyKeys = controls.filter { PadPage.isLCDKey($0.key) }
+        let sourcePages: [PadPage]
         if let pages, !pages.isEmpty {
-            let normalizedPages = pages.map { PadPage(id: $0.id, name: $0.name, controls: $0.controls) }
-            self.pages = normalizedPages
-            self.controls = controls.filter { !PadPage.isLCDKey($0.key) }
-            self.activePageID = activePageID.flatMap { selectedID in
-                normalizedPages.first(where: { $0.id == selectedID })?.id
-            } ?? normalizedPages[0].id
+            sourcePages = pages
         } else {
-            let pageControls = controls.filter { PadPage.isLCDKey($0.key) }
-            self.pages = [PadPage(id: "default", name: "Page 1", controls: pageControls)]
-            self.controls = controls.filter { !PadPage.isLCDKey($0.key) }
-            self.activePageID = "default"
+            sourcePages = [PadPage(id: "page1", name: "Page 1", controls: legacyKeys)]
+        }
+        let fixedPages = (0..<3).map { index in
+            let source = sourcePages.indices.contains(index) ? sourcePages[index] : nil
+            let sourceID = source?.id ?? ""
+            let sourceName = source?.name ?? ""
+            return PadPage(
+                id: sourceID.isEmpty ? Self.pageIDs[index] : sourceID,
+                name: sourceName.isEmpty ? "Page \(index + 1)" : sourceName,
+                controls: source?.controls ?? [:]
+            )
+        }
+        self.pages = fixedPages + Array(sourcePages.dropFirst(3))
+        self.controls = controls.filter { !PadPage.isLCDKey($0.key) }
+
+        if let activePageID, let oldIndex = sourcePages.firstIndex(where: { $0.id == activePageID }), oldIndex < 3 {
+            self.activePageID = self.pages[oldIndex].id
+        } else if let activePageID, fixedPages.contains(where: { $0.id == activePageID }) {
+            self.activePageID = activePageID
+        } else {
+            self.activePageID = fixedPages[0].id
         }
     }
 
@@ -157,18 +175,21 @@ struct PadProfile: Codable, Equatable, Identifiable {
     }
 
     var activePage: PadPage {
-        pages.first(where: { $0.id == activePageID }) ?? pages[0]
+        visiblePages.first(where: { $0.id == activePageID }) ?? visiblePages[0]
     }
+
+    var visiblePages: [PadPage] { Array(pages.prefix(3)) }
 
     @discardableResult
     mutating func selectPage(_ pageID: String) -> Bool {
-        guard pages.contains(where: { $0.id == pageID }), activePageID != pageID else { return false }
+        guard visiblePages.contains(where: { $0.id == pageID }), activePageID != pageID else { return false }
         activePageID = pageID
         return true
     }
 
     @discardableResult
     mutating func movePage(by offset: Int) -> Bool {
+        let pages = visiblePages
         guard pages.count > 1,
               let currentIndex = pages.firstIndex(where: { $0.id == activePageID }) else { return false }
         let nextIndex = (currentIndex + offset % pages.count + pages.count) % pages.count
@@ -177,23 +198,23 @@ struct PadProfile: Codable, Equatable, Identifiable {
 
     static func starter(named name: String = "Default") -> PadProfile {
         var controls: [String: ControlProfile] = [:]
-        for key in 1...6 {
-            let id = "key\(key)"
-            controls[id] = ControlProfile(id: id)
-        }
         for button in 7...9 {
             let id = "button\(button)"
             controls[id] = ControlProfile(id: id)
         }
-        controls["button7"]?.action = .previousPage
-        controls["button9"]?.action = .nextPage
+        controls["button7"]?.action = .pageNavigation
+        controls["button8"]?.action = .pageNavigation
+        controls["button9"]?.action = .pageNavigation
         for knob in 1...3 {
             for suffix in ["Press", "CW", "CCW"] {
                 let id = "knob\(knob)\(suffix)"
                 controls[id] = ControlProfile(id: id)
             }
         }
-        return PadProfile(name: name, brightness: 50, controls: controls)
+        let pages = Self.pageIDs.enumerated().map { index, id in
+            PadPage(id: id, name: "Page \(index + 1)")
+        }
+        return PadProfile(name: name, brightness: 50, controls: controls, pages: pages)
     }
 
     func control(_ id: String, pageID: String? = nil) -> ControlProfile {
@@ -214,20 +235,14 @@ struct PadProfile: Codable, Equatable, Identifiable {
         }
     }
 
-    mutating func addPage() -> PadPage {
-        let page = PadPage(id: UUID().uuidString.lowercased(), name: "Page \(pages.count + 1)")
-        pages.append(page)
-        activePageID = page.id
-        return page
-    }
-
-    mutating func removePage(_ pageID: String) -> Bool {
-        guard pages.count > 1, let index = pages.firstIndex(where: { $0.id == pageID }) else { return false }
-        pages.remove(at: index)
-        if activePageID == pageID {
-            activePageID = pages[min(index, pages.count - 1)].id
+    func pageID(for controlID: String, action: ActionKind) -> String? {
+        guard action == .pageNavigation else { return nil }
+        switch controlID {
+        case "button7": return visiblePages[0].id
+        case "button8": return visiblePages[1].id
+        case "button9": return visiblePages[2].id
+        default: return nil
         }
-        return true
     }
 }
 

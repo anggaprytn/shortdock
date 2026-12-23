@@ -23,6 +23,7 @@ private final class HIDDeviceReference: @unchecked Sendable {
 private final class HIDOutputQueue: @unchecked Sendable {
     private let queue = DispatchQueue(label: "local.shortdock.hid-output", qos: .userInitiated)
     private let lock = NSLock()
+    private let artworkVersionGate = ArtworkVersionGate()
     private var currentGeneration: UInt64 = 0
 
     func beginSession() -> UInt64 {
@@ -36,6 +37,10 @@ private final class HIDOutputQueue: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if currentGeneration == generation { currentGeneration &+= 1 }
+    }
+
+    func setLatestArtworkVersion(_ version: UInt64) {
+        artworkVersionGate.setLatest(version)
     }
 
     func submit(
@@ -74,6 +79,57 @@ private final class HIDOutputQueue: @unchecked Sendable {
         }
     }
 
+    func submitArtworkBatches(
+        _ batches: [[[UInt8]]],
+        to device: IOHIDDevice,
+        generation: UInt64,
+        operationVersion: UInt64,
+        completion: @escaping (Result<Void, HIDOutputFailure>) -> Void
+    ) {
+        let target = HIDDeviceReference(device)
+        artworkVersionGate.setLatest(operationVersion)
+        queue.async {
+            for keyReports in batches {
+                guard self.isCurrent(generation) else {
+                    completion(.failure(.cancelled))
+                    return
+                }
+                guard self.artworkVersionGate.isLatest(operationVersion) else {
+                    completion(.failure(.cancelled))
+                    return
+                }
+
+                // Finish a key's BAT/data/STP sequence once it starts. A newer
+                // page request takes effect between keys, avoiding a partial
+                // image commit while still making rapid selections latest-wins.
+                for report in keyReports {
+                    guard self.isCurrent(generation) else {
+                        completion(.failure(.cancelled))
+                        return
+                    }
+                    guard report.count == 1024 else {
+                        completion(.failure(.invalidReport))
+                        return
+                    }
+                    let result = report.withUnsafeBufferPointer { buffer in
+                        IOHIDDeviceSetReport(
+                            target.device,
+                            kIOHIDReportTypeOutput,
+                            0,
+                            buffer.baseAddress!,
+                            buffer.count
+                        )
+                    }
+                    guard result == kIOReturnSuccess else {
+                        completion(.failure(.io(result)))
+                        return
+                    }
+                }
+            }
+            completion(.success(()))
+        }
+    }
+
     private func isCurrent(_ generation: UInt64) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -90,6 +146,7 @@ final class DeviceController: ObservableObject {
 
     var onControlEvent: ((String, Bool) -> Void)?
     var onConnected: (() -> Void)?
+    var onDisconnected: (() -> Void)?
 
     private var manager: IOHIDManager?
     private var managerIsOpen = false
@@ -138,6 +195,10 @@ final class DeviceController: ObservableObject {
         sendCommand("LIG", fields: [10: UInt8(desiredBrightness)], on: activeDevice)
     }
 
+    func setLatestArtworkVersion(_ version: UInt64) {
+        outputQueue.setLatestArtworkVersion(version)
+    }
+
     /// Returns true when the encoded image was accepted into the ordered HID
     /// queue. The asynchronous status reports whether the OS accepted the write.
     @discardableResult
@@ -168,6 +229,65 @@ final class DeviceController: ObservableObject {
                     completion?(false)
                 case .failure(.invalidReport):
                     self.status = "Invalid HID report for key \(key)"
+                    completion?(false)
+                case .failure(.io(let code)):
+                    self.status = "Device write failed · \(Self.hex(code))"
+                    completion?(false)
+                }
+            }
+        }
+        return true
+    }
+
+    /// Queues all six LCD keys as one ordered page operation. A superseded
+    /// operation may finish the key already in flight, then stops before the
+    /// next key so the newest page batch owns the final device state.
+    @discardableResult
+    func uploadArtworkBatch(
+        _ uploads: [LCDArtworkUpload],
+        operationVersion: UInt64,
+        completion: (@MainActor (Bool) -> Void)? = nil
+    ) -> Bool {
+        outputQueue.setLatestArtworkVersion(operationVersion)
+        guard uploads.count == 6,
+              Set(uploads.map(\.key)) == Set(1...6),
+              let activeDevice,
+              let generation = activeOutputGeneration else {
+            status = "Connect the device before syncing a page"
+            return false
+        }
+
+        var reportBatches: [[[UInt8]]] = []
+        reportBatches.reserveCapacity(6)
+        for upload in uploads.sorted(by: { $0.key < $1.key }) {
+            guard let data = makeDeviceJPEG(from: upload.bitmap), data.count <= 65_535 else {
+                status = "Could not prepare key art for key \(upload.key)"
+                return false
+            }
+            reportBatches.append(Self.jpegReports(data, to: upload.key))
+        }
+
+        status = "Sending six page images…"
+        outputQueue.submitArtworkBatches(
+            reportBatches,
+            to: activeDevice,
+            generation: generation,
+            operationVersion: operationVersion
+        ) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.activeOutputGeneration == generation else {
+                    completion?(false)
+                    return
+                }
+                switch result {
+                case .success:
+                    self.status = "Page image writes accepted"
+                    completion?(true)
+                case .failure(.cancelled):
+                    completion?(false)
+                case .failure(.invalidReport):
+                    self.status = "Invalid HID report during page sync"
                     completion?(false)
                 case .failure(.io(let code)):
                     self.status = "Device write failed · \(Self.hex(code))"
@@ -250,6 +370,7 @@ final class DeviceController: ObservableObject {
         activeDevice = nil
         isConnected = false
         status = "Device disconnected · reconnecting…"
+        onDisconnected?()
     }
 
     fileprivate func received(_ bytes: [UInt8]) {
@@ -369,6 +490,11 @@ final class DeviceController: ObservableObject {
             if managerIsOpen { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
         }
     }
+}
+
+struct LCDArtworkUpload {
+    let key: Int
+    let bitmap: NSBitmapImageRep
 }
 
 private func deviceMatched(_ context: UnsafeMutableRawPointer?, _ result: IOReturn, _ sender: UnsafeMutableRawPointer?, _ device: IOHIDDevice) {
