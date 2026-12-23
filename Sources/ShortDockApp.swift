@@ -15,7 +15,7 @@ struct ShortDockApp: App {
         .defaultSize(width: 1060, height: 760)
 
         MenuBarExtra("ShortDock", systemImage: "square.grid.3x2.fill") {
-            MenuBarStatusView(model: model)
+            MenuBarStatusView(device: model.device)
         }
         .menuBarExtraStyle(.menu)
     }
@@ -34,10 +34,10 @@ struct MainView: View {
 
     private var selected: ControlProfile { model.control(model.selectedControlID) }
     private var selectedIsLCD: Bool { model.selectedControlID.hasPrefix("key") }
-    private var deviceStatusDetail: String? {
-        let status = model.device.status
-        guard status != "Looking for the Stream Dock…", !status.hasPrefix("Connected ·") else { return nil }
-        return status
+    private var previewTitle: String {
+        let title = selected.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { return String(title.prefix(6)) }
+        return selected.action == .none ? "Add action" : selected.action.title
     }
 
     var body: some View {
@@ -50,16 +50,6 @@ struct MainView: View {
                 editorPanel
                     .frame(maxWidth: .infinity, minHeight: 565)
             }
-
-            HStack(spacing: 8) {
-                Image(systemName: "bolt.horizontal.circle.fill")
-                    .foregroundStyle(Color.cyan)
-                Text("ShortDock runs from the menu bar.")
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 4)
         }
         .padding(20)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -82,31 +72,20 @@ struct MainView: View {
     }
 
     private var topBar: some View {
-        HStack(alignment: .center, spacing: 14) {
+        HStack(alignment: .center, spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 15, style: .continuous)
                     .fill(LinearGradient(colors: [Color.cyan.opacity(0.9), Color.blue.opacity(0.8)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 48, height: 48)
+                    .frame(width: 42, height: 42)
                 Image(systemName: "square.grid.3x2.fill")
-                    .font(.system(size: 21, weight: .bold))
+                    .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(.white)
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text("ShortDock")
-                    .font(.system(size: 23, weight: .bold, design: .rounded))
-            }
+            Text("ShortDock")
+                .font(.system(size: 22, weight: .bold, design: .rounded))
             Spacer()
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(model.device.isConnected ? Color.green : Color.orange)
-                    .frame(width: 8, height: 8)
-                Text(model.device.isConnected ? "Connected" : "Searching…")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(model.device.isConnected ? Color.green : Color.orange)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(Color.white.opacity(0.06), in: Capsule())
+            profileChooser
+            DeviceConnectionBadge(device: model.device)
             if model.shellCommandRunning {
                 Button {
                     model.cancelShellCommand()
@@ -131,6 +110,7 @@ struct MainView: View {
                         index: "\(key)",
                         title: model.control(id).title,
                         iconURL: model.iconURL(for: id),
+                        actionKind: model.control(id).action,
                         isSelected: model.selectedControlID == id
                     ) { model.selectControl(id) }
                 }
@@ -169,12 +149,7 @@ struct MainView: View {
             }
             .padding(.top, 2)
 
-            if let deviceStatusDetail {
-                Text(deviceStatusDetail)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
+            DeviceStatusMessage(device: model.device)
         }
         .padding(18)
         .background(panelBackground)
@@ -182,12 +157,8 @@ struct MainView: View {
 
     private var editorPanel: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(controlName(model.selectedControlID))
-                    .font(.system(size: 21, weight: .bold, design: .rounded))
-                Spacer()
-                profileChooser
-            }
+            Text(controlName(model.selectedControlID))
+                .font(.system(size: 21, weight: .bold, design: .rounded))
 
             VStack(alignment: .leading, spacing: 10) {
                 Text("Label")
@@ -210,6 +181,7 @@ struct MainView: View {
                     )) {
                         ForEach(ActionKind.allCases) { kind in Text(kind.title).tag(kind) }
                     }
+                    .labelsHidden()
                     .frame(maxWidth: 245)
                 }
                 actionEditor
@@ -219,20 +191,7 @@ struct MainView: View {
                 iconEditor
             }
 
-            if !model.device.eventHistory.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    Label(model.device.recentEvent, systemImage: "waveform.path")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    let previousEvents = model.device.eventHistory.dropFirst().prefix(3)
-                    if !previousEvents.isEmpty {
-                        Text(previousEvents.joined(separator: "  ·  "))
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
-                }
-            }
+            DeviceEventSummary(device: model.device)
 
             Spacer(minLength: 0)
             HStack {
@@ -241,10 +200,11 @@ struct MainView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 Spacer(minLength: 8)
-                Button("Sync configured keys") { model.syncConfiguredImages() }
+                DeviceConnectionButton(device: model.device, title: "Sync configured keys") {
+                    model.syncConfiguredImages()
+                }
                     .buttonStyle(.borderedProminent)
                     .tint(Color.cyan.opacity(0.85))
-                    .disabled(!model.device.isConnected)
             }
         }
         .padding(18)
@@ -255,10 +215,7 @@ struct MainView: View {
     private var actionEditor: some View {
         switch selected.action {
         case .none:
-            Text("Choose a shortcut, app, or command to run when this control is pressed.")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .padding(.top, 5)
+            EmptyView()
         case .shortcut:
             VStack(alignment: .leading, spacing: 9) {
                 TextField("⌘⇧4", text: Binding(
@@ -335,9 +292,11 @@ struct MainView: View {
                         .scaledToFit()
                         .padding(4)
                 } else {
-                    Text(selected.title.isEmpty ? "ICON" : String(selected.title.prefix(6)))
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
+                    Text(previewTitle)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .foregroundStyle(selected.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.secondary : Color.white)
                         .padding(4)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.cyan.opacity(0.32), in: RoundedRectangle(cornerRadius: 7))
@@ -349,9 +308,10 @@ struct MainView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Button("Choose image…") { showingIconImporter = true }
                     .buttonStyle(.bordered)
-                Button("Upload text art") { model.uploadSelectedArt() }
+                DeviceConnectionButton(device: model.device, title: "Upload text art") {
+                    model.uploadSelectedArt()
+                }
                     .buttonStyle(.bordered)
-                    .disabled(!model.device.isConnected)
             }
             Spacer(minLength: 0)
         }
@@ -359,23 +319,44 @@ struct MainView: View {
     }
 
     private var profileChooser: some View {
-        HStack(spacing: 7) {
-            Picker("Profile", selection: Binding(
-                get: { model.profile.name },
-                set: { model.loadProfile($0) }
-            )) {
-                ForEach(model.profileNames, id: \.self) { name in Text(name).tag(name) }
+        Menu {
+            ForEach(model.profileNames, id: \.self) { name in
+                Button {
+                    model.loadProfile(name)
+                } label: {
+                    if name == model.profile.name {
+                        Label(name, systemImage: "checkmark")
+                    } else {
+                        Text(name)
+                    }
+                }
             }
-            .frame(width: 150)
+            Divider()
             Button {
                 newProfileName = "Profile"
                 showingNewProfile = true
             } label: {
-                Image(systemName: "plus")
+                Label("New Profile…", systemImage: "plus")
             }
-            .buttonStyle(.bordered)
-            .help("Create a local profile")
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "square.stack.3d.up")
+                    .foregroundStyle(Color.cyan)
+                Text(model.profile.name)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 10)
+            .frame(minWidth: 150, maxWidth: 190, minHeight: 34)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
+        .menuStyle(.borderlessButton)
+        .help("Switch or create a local profile")
+        .accessibilityLabel("Profile: \(model.profile.name)")
     }
 
     private var panelBackground: some View {
@@ -409,19 +390,104 @@ struct MainView: View {
     }
 }
 
+private struct DeviceConnectionBadge: View {
+    @ObservedObject var device: DeviceController
+
+    private var title: String {
+        if device.isConnected { return "Connected" }
+        if device.status.hasPrefix("HID access failed") { return "HID access issue" }
+        if device.status.hasPrefix("Device disconnected") { return "Reconnecting…" }
+        return "Searching…"
+    }
+
+    private var color: Color {
+        if device.isConnected { return .green }
+        if device.status == "Looking for the Stream Dock…" { return .secondary }
+        return .orange
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(color)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 11)
+        .frame(minHeight: 34)
+        .background(Color.white.opacity(0.05), in: Capsule())
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct DeviceStatusMessage: View {
+    @ObservedObject var device: DeviceController
+
+    var body: some View {
+        if !device.isConnected && device.status != "Looking for the Stream Dock…" {
+            Text(device.status)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+    }
+}
+
+private struct DeviceEventSummary: View {
+    @ObservedObject var device: DeviceController
+
+    var body: some View {
+        if !device.eventHistory.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Label(device.recentEvent, systemImage: "waveform.path")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                let previousEvents = device.eventHistory.dropFirst().prefix(3)
+                if !previousEvents.isEmpty {
+                    Text(previousEvents.joined(separator: "  ·  "))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+}
+
+private struct DeviceConnectionButton: View {
+    @ObservedObject var device: DeviceController
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(title, action: action)
+            .disabled(!device.isConnected)
+    }
+}
+
 private struct ControlTile: View {
     let index: String
     let title: String
     let iconURL: URL?
+    let actionKind: ActionKind
     let isSelected: Bool
-    let action: () -> Void
+    let onSelect: () -> Void
+
+    private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var displayTitle: String {
+        if !trimmedTitle.isEmpty { return trimmedTitle }
+        return actionKind == .none ? "Add action" : actionKind.title
+    }
 
     var body: some View {
-        Button(action: action) {
+        Button(action: onSelect) {
             VStack(spacing: 5) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.black.opacity(0.28))
+                        .fill(isSelected ? Color.cyan.opacity(0.10) : Color.black.opacity(0.28))
                     if let iconURL, let image = NSImage(contentsOf: iconURL) {
                         Image(nsImage: image)
                             .resizable()
@@ -429,14 +495,14 @@ private struct ControlTile: View {
                             .padding(8)
                     } else {
                         VStack(spacing: 7) {
-                            Image(systemName: "square.fill")
-                                .font(.system(size: 22, weight: .light))
-                                .foregroundStyle(Color.cyan.opacity(0.8))
-                            Text(title.isEmpty ? "Key" : title)
+                            Image(systemName: trimmedTitle.isEmpty && actionKind == .none ? "plus" : "square.fill")
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundStyle(isSelected ? Color.cyan : Color.cyan.opacity(0.8))
+                            Text(displayTitle)
                                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                                 .lineLimit(2)
                                 .multilineTextAlignment(.center)
-                                .foregroundStyle(.white.opacity(0.88))
+                                .foregroundStyle(trimmedTitle.isEmpty ? Color.secondary : Color.white.opacity(0.88))
                         }
                         .padding(10)
                     }
@@ -467,11 +533,14 @@ private struct SmallControlButton: View {
             Text(title)
                 .font(.system(size: 11, weight: .bold, design: .rounded))
                 .frame(maxWidth: .infinity, minHeight: 32)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1) }
-            .frame(maxWidth: .infinity)
-            .background(selected ? Color.cyan.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(selected ? Color.cyan : .clear, lineWidth: 1.5) }
+                .background(
+                    selected ? Color.cyan.opacity(0.14) : Color.white.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(selected ? Color.cyan : Color.white.opacity(0.08), lineWidth: selected ? 1.5 : 1)
+                }
         }
         .buttonStyle(.plain)
     }
@@ -501,11 +570,11 @@ private struct KnobPicker: View {
             VStack(spacing: 4) {
                 Image(systemName: symbol)
                     .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 28, height: 28)
+                    .frame(width: 30, height: 30)
                     .background(selectedID == id ? Color.cyan.opacity(0.35) : Color.white.opacity(0.08), in: Circle())
                     .overlay { Circle().stroke(selectedID == id ? Color.cyan : Color.white.opacity(0.08), lineWidth: 1) }
                 Text(title)
-                    .font(.system(size: 8, weight: .medium))
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
             }
         }
@@ -515,14 +584,14 @@ private struct KnobPicker: View {
 }
 
 private struct MenuBarStatusView: View {
-    @ObservedObject var model: AppModel
+    @ObservedObject var device: DeviceController
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Text(model.device.status)
+        Text(device.status)
             .font(.system(size: 12, weight: .medium))
-        if !model.device.recentEvent.isEmpty {
-            Text(model.device.recentEvent)
+        if !device.eventHistory.isEmpty {
+            Text(device.recentEvent)
                 .font(.system(size: 11))
         }
         Divider()
