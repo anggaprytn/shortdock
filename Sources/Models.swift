@@ -5,6 +5,8 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
     case shortcut
     case launchApp
     case shellCommand
+    case previousPage
+    case nextPage
 
     var id: String { rawValue }
 
@@ -14,6 +16,8 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
         case .shortcut: return "Keyboard shortcut"
         case .launchApp: return "Open an app"
         case .shellCommand: return "Run a shell command"
+        case .previousPage: return "Previous page"
+        case .nextPage: return "Next page"
         }
     }
 }
@@ -27,14 +31,149 @@ struct ControlProfile: Codable, Equatable, Identifiable {
     var shellCommand: String = ""
     var shellTimeoutSeconds: Int? = nil
     var iconFilename: String? = nil
+    var agentRadarEnabled: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, action, shortcut, appPath, shellCommand, shellTimeoutSeconds, iconFilename, agentRadarEnabled
+    }
+
+    init(
+        id: String,
+        title: String = "",
+        action: ActionKind = .none,
+        shortcut: String = "⌘K",
+        appPath: String = "",
+        shellCommand: String = "",
+        shellTimeoutSeconds: Int? = nil,
+        iconFilename: String? = nil,
+        agentRadarEnabled: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.action = action
+        self.shortcut = shortcut
+        self.appPath = appPath
+        self.shellCommand = shellCommand
+        self.shellTimeoutSeconds = shellTimeoutSeconds
+        self.iconFilename = iconFilename
+        self.agentRadarEnabled = agentRadarEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        title = try values.decodeIfPresent(String.self, forKey: .title) ?? ""
+        action = try values.decodeIfPresent(ActionKind.self, forKey: .action) ?? .none
+        shortcut = try values.decodeIfPresent(String.self, forKey: .shortcut) ?? "⌘K"
+        appPath = try values.decodeIfPresent(String.self, forKey: .appPath) ?? ""
+        shellCommand = try values.decodeIfPresent(String.self, forKey: .shellCommand) ?? ""
+        shellTimeoutSeconds = try values.decodeIfPresent(Int.self, forKey: .shellTimeoutSeconds)
+        iconFilename = try values.decodeIfPresent(String.self, forKey: .iconFilename)
+        agentRadarEnabled = try values.decodeIfPresent(Bool.self, forKey: .agentRadarEnabled) ?? false
+    }
+}
+
+struct LCDArtworkSlot: Hashable {
+    let profileID: String
+    let pageID: String
+    let keyID: String
+}
+
+struct PadPage: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var controls: [String: ControlProfile]
+
+    init(id: String, name: String, controls: [String: ControlProfile] = [:]) {
+        self.id = id
+        self.name = name
+        var complete = controls
+        for key in 1...6 {
+            let keyID = "key\(key)"
+            if complete[keyID] == nil { complete[keyID] = ControlProfile(id: keyID) }
+        }
+        self.controls = complete.filter { Self.isLCDKey($0.key) }
+    }
+
+    func control(_ id: String) -> ControlProfile {
+        controls[id] ?? ControlProfile(id: id)
+    }
+
+    static func isLCDKey(_ id: String) -> Bool {
+        guard id.hasPrefix("key"), let number = Int(id.dropFirst(3)) else { return false }
+        return (1...6).contains(number)
+    }
 }
 
 struct PadProfile: Codable, Equatable, Identifiable {
     var name: String
     var brightness: Int
     var controls: [String: ControlProfile]
+    var pages: [PadPage]
+    var activePageID: String
+
+    private enum CodingKeys: String, CodingKey {
+        case name, brightness, controls, pages, activePageID
+    }
 
     var id: String { name }
+
+    init(name: String, brightness: Int, controls: [String: ControlProfile], pages: [PadPage]? = nil, activePageID: String? = nil) {
+        self.name = name
+        self.brightness = brightness
+
+        if let pages, !pages.isEmpty {
+            let normalizedPages = pages.map { PadPage(id: $0.id, name: $0.name, controls: $0.controls) }
+            self.pages = normalizedPages
+            self.controls = controls.filter { !PadPage.isLCDKey($0.key) }
+            self.activePageID = activePageID.flatMap { selectedID in
+                normalizedPages.first(where: { $0.id == selectedID })?.id
+            } ?? normalizedPages[0].id
+        } else {
+            let pageControls = controls.filter { PadPage.isLCDKey($0.key) }
+            self.pages = [PadPage(id: "default", name: "Page 1", controls: pageControls)]
+            self.controls = controls.filter { !PadPage.isLCDKey($0.key) }
+            self.activePageID = "default"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let name = try values.decode(String.self, forKey: .name)
+        let brightness = try values.decodeIfPresent(Int.self, forKey: .brightness) ?? 50
+        let controls = try values.decodeIfPresent([String: ControlProfile].self, forKey: .controls) ?? [:]
+        let pages = try values.decodeIfPresent([PadPage].self, forKey: .pages)
+        let activePageID = try values.decodeIfPresent(String.self, forKey: .activePageID)
+        self.init(name: name, brightness: brightness, controls: controls, pages: pages, activePageID: activePageID)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(name, forKey: .name)
+        try values.encode(brightness, forKey: .brightness)
+        try values.encode(controls, forKey: .controls)
+        try values.encode(pages, forKey: .pages)
+        try values.encode(activePageID, forKey: .activePageID)
+    }
+
+    var activePage: PadPage {
+        pages.first(where: { $0.id == activePageID }) ?? pages[0]
+    }
+
+    @discardableResult
+    mutating func selectPage(_ pageID: String) -> Bool {
+        guard pages.contains(where: { $0.id == pageID }), activePageID != pageID else { return false }
+        activePageID = pageID
+        return true
+    }
+
+    @discardableResult
+    mutating func movePage(by offset: Int) -> Bool {
+        guard pages.count > 1,
+              let currentIndex = pages.firstIndex(where: { $0.id == activePageID }) else { return false }
+        let nextIndex = (currentIndex + offset % pages.count + pages.count) % pages.count
+        return selectPage(pages[nextIndex].id)
+    }
 
     static func starter(named name: String = "Default") -> PadProfile {
         var controls: [String: ControlProfile] = [:]
@@ -46,6 +185,8 @@ struct PadProfile: Codable, Equatable, Identifiable {
             let id = "button\(button)"
             controls[id] = ControlProfile(id: id)
         }
+        controls["button7"]?.action = .previousPage
+        controls["button9"]?.action = .nextPage
         for knob in 1...3 {
             for suffix in ["Press", "CW", "CCW"] {
                 let id = "knob\(knob)\(suffix)"
@@ -55,8 +196,38 @@ struct PadProfile: Codable, Equatable, Identifiable {
         return PadProfile(name: name, brightness: 50, controls: controls)
     }
 
-    func control(_ id: String) -> ControlProfile {
-        controls[id] ?? ControlProfile(id: id)
+    func control(_ id: String, pageID: String? = nil) -> ControlProfile {
+        if PadPage.isLCDKey(id) {
+            let selectedPageID = pageID ?? activePageID
+            return pages.first(where: { $0.id == selectedPageID })?.control(id) ?? ControlProfile(id: id)
+        }
+        return controls[id] ?? ControlProfile(id: id)
+    }
+
+    mutating func setControl(_ control: ControlProfile, pageID: String? = nil) {
+        if PadPage.isLCDKey(control.id) {
+            let selectedPageID = pageID ?? activePageID
+            guard let index = pages.firstIndex(where: { $0.id == selectedPageID }) else { return }
+            pages[index].controls[control.id] = control
+        } else {
+            controls[control.id] = control
+        }
+    }
+
+    mutating func addPage() -> PadPage {
+        let page = PadPage(id: UUID().uuidString.lowercased(), name: "Page \(pages.count + 1)")
+        pages.append(page)
+        activePageID = page.id
+        return page
+    }
+
+    mutating func removePage(_ pageID: String) -> Bool {
+        guard pages.count > 1, let index = pages.firstIndex(where: { $0.id == pageID }) else { return false }
+        pages.remove(at: index)
+        if activePageID == pageID {
+            activePageID = pages[min(index, pages.count - 1)].id
+        }
+        return true
     }
 }
 
@@ -109,9 +280,9 @@ final class ProfileStore {
         return profile
     }
 
-    func copyIcon(from sourceURL: URL, profileName: String, controlID: String) throws -> String {
-        let profileDirectory = directoryURL(for: profileName)
-        let assetsDirectory = profileDirectory.appendingPathComponent("assets", isDirectory: true)
+    func copyIcon(from sourceURL: URL, profileName: String, pageID: String, controlID: String) throws -> String {
+        let assetsDirectory = pageDirectory(profileName: profileName, pageID: pageID)
+            .appendingPathComponent("assets", isDirectory: true)
         try FileManager.default.createDirectory(at: assetsDirectory, withIntermediateDirectories: true)
 
         let ext = sourceURL.pathExtension.isEmpty ? "img" : sourceURL.pathExtension.lowercased()
@@ -123,10 +294,18 @@ final class ProfileStore {
         return filename
     }
 
-    func iconURL(profileName: String, filename: String?) -> URL? {
+    func iconURL(profileName: String, pageID: String, filename: String?) -> URL? {
         guard let filename, !filename.contains("/"), !filename.contains("\\") else { return nil }
-        let url = directoryURL(for: profileName).appendingPathComponent("assets", isDirectory: true).appendingPathComponent(filename)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        let pageURL = pageDirectory(profileName: profileName, pageID: pageID)
+            .appendingPathComponent("assets", isDirectory: true)
+            .appendingPathComponent(filename)
+        if FileManager.default.fileExists(atPath: pageURL.path) { return pageURL }
+
+        // Older profiles kept key artwork in the profile-level assets folder.
+        let legacyURL = directoryURL(for: profileName)
+            .appendingPathComponent("assets", isDirectory: true)
+            .appendingPathComponent(filename)
+        return FileManager.default.fileExists(atPath: legacyURL.path) ? legacyURL : nil
     }
 
     private func profileURL(for name: String) -> URL {
@@ -135,6 +314,12 @@ final class ProfileStore {
 
     private func directoryURL(for name: String) -> URL {
         profilesURL.appendingPathComponent(safeComponent(name), isDirectory: true)
+    }
+
+    private func pageDirectory(profileName: String, pageID: String) -> URL {
+        directoryURL(for: profileName)
+            .appendingPathComponent("pages", isDirectory: true)
+            .appendingPathComponent(safeComponent(pageID), isDirectory: true)
     }
 
     private func safeComponent(_ value: String) -> String {

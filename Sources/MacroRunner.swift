@@ -51,22 +51,29 @@ final class MacroRunner {
         onStatus?("Stopping shell command…")
     }
 
-    func run(_ control: ControlProfile) {
+    func run(_ control: ControlProfile, onDispatch: @escaping (Bool) -> Void = { _ in }) {
         switch control.action {
         case .none:
+            onDispatch(false)
+            return
+        case .previousPage, .nextPage:
+            onDispatch(false)
             return
         case .shortcut:
             guard let shortcut = ShortcutParser.parse(control.shortcut) else {
                 onStatus?("Enter a shortcut such as ⌘⇧4")
+                onDispatch(false)
                 return
             }
             guard CGPreflightPostEventAccess() else {
                 onStatus?("macOS Accessibility permission is needed for keyboard shortcuts")
+                onDispatch(false)
                 return
             }
             guard let down = CGEvent(keyboardEventSource: nil, virtualKey: shortcut.keyCode, keyDown: true),
                   let up = CGEvent(keyboardEventSource: nil, virtualKey: shortcut.keyCode, keyDown: false) else {
                 onStatus?("Could not create the keyboard event")
+                onDispatch(false)
                 return
             }
             down.flags = shortcut.flags
@@ -74,9 +81,11 @@ final class MacroRunner {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
             onStatus?("Sent \(control.shortcut)")
+            onDispatch(true)
         case .launchApp:
             guard !control.appPath.isEmpty else {
                 onStatus?("Choose an application first")
+                onDispatch(false)
                 return
             }
             let url = URL(fileURLWithPath: control.appPath)
@@ -84,11 +93,15 @@ final class MacroRunner {
                 let message = error == nil ? "Opened \(url.deletingPathExtension().lastPathComponent)" : "Could not open app: \(error!.localizedDescription)"
                 DispatchQueue.main.async { [weak self] in
                     self?.onStatus?(message)
+                    onDispatch(error == nil)
                 }
             }
         case .shellCommand:
             let command = control.shellCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !command.isEmpty else { return }
+            guard !command.isEmpty else {
+                onDispatch(false)
+                return
+            }
             let timeout = TimeInterval(control.shellTimeoutSeconds ?? 60)
             let runID = UUID()
             guard shellCommands.start(command: command, timeout: timeout, completion: { [weak self] result in
@@ -106,11 +119,13 @@ final class MacroRunner {
                 }
             }) else {
                 onStatus?("A shell command is already running")
+                onDispatch(false)
                 return
             }
             activeShellCommandID = runID
             onShellRunningChanged?(true)
             onStatus?("Running command · stops after \(Int(timeout)) seconds")
+            onDispatch(true)
         }
     }
 }

@@ -2,6 +2,29 @@ import AppKit
 import Foundation
 
 enum KeyArtRenderer {
+    static func makeBlankBitmap() -> NSBitmapImageRep? {
+        let side = 64
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: side,
+            pixelsHigh: side,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphics
+        graphics.cgContext.setFillColor(NSColor.black.cgColor)
+        graphics.cgContext.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        NSGraphicsContext.restoreGraphicsState()
+        return bitmap
+    }
+
     static func makeBitmap(title: String, iconURL: URL?) -> NSBitmapImageRep? {
         let side = 64
         guard let bitmap = NSBitmapImageRep(

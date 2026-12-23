@@ -1,0 +1,438 @@
+import AppKit
+import Combine
+import Foundation
+
+enum AgentRadarState: String, Codable, Sendable {
+    case running
+    case completed
+    case attention
+    case failed
+    case unknown
+}
+
+struct AgentRadarDot: Equatable, Sendable {
+    let sessionID: String
+    let state: AgentRadarState
+    let acknowledged: Bool
+    let signalID: String?
+}
+
+struct AgentRadarFrame: Equatable, Sendable {
+    let slots: [AgentRadarDot?]
+
+    static let empty = AgentRadarFrame(slots: Array(repeating: nil, count: 9))
+    var isEmpty: Bool { !slots.contains { $0 != nil } }
+}
+
+/// Normalized, state-only input consumed by Agent Radar. Providers map their
+/// own lifecycle and status vocabulary into these values before publishing.
+struct AgentRadarSourceSession: Sendable, Equatable {
+    let id: String
+    let state: AgentRadarState
+    let kind: String?
+    let revision: String?
+    let changedAt: Date?
+    let isLive: Bool
+    let isRelevant: Bool
+}
+
+enum AgentRadarSourceEvent: Sendable {
+    case upsert(AgentRadarSourceSession)
+    case lost(sessionID: String)
+    case finished(sessionID: String)
+    case removed(sessionID: String)
+}
+
+enum AgentRadarSourceUpdate: Sendable {
+    case availability(connected: Bool)
+    case heartbeat
+    case snapshot([AgentRadarSourceSession])
+    case event(AgentRadarSourceEvent)
+}
+
+private struct AgentRadarSession: Codable, Identifiable, Equatable {
+    var id: String
+    var state: AgentRadarState
+    var kind: String?
+    var signalID: String?
+    var acknowledgedSignalID: String?
+    var reviewedSignalID: String?
+    var resolvedSignalID: String?
+    var completedUntil: Date?
+    var changedAt: Date?
+    var sourceIsLive: Bool
+    var isRelevant: Bool
+    var updatedAt: Date
+}
+
+private struct AgentRadarArchive: Codable {
+    var sessions: [AgentRadarSession]
+}
+
+/// Provider-independent, state-only projection for the nine-dot display.
+@MainActor
+final class AgentRadarStore: ObservableObject {
+    @Published private(set) var isConnected = false
+    @Published private(set) var sessionCount = 0
+    @Published private(set) var hiddenSessionCount = 0
+
+    private let archiveURL: URL
+    private var sessions: [String: AgentRadarSession]
+    private var slotAssignments = Array<String?>(repeating: nil, count: 9)
+    private let completedRetention: TimeInterval = 15 * 60
+
+    init() {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let directory = support.appendingPathComponent("ShortDock", isDirectory: true)
+        archiveURL = directory.appendingPathComponent("AgentRadar.json")
+        let archive = (try? Data(contentsOf: archiveURL)).flatMap { try? JSONDecoder().decode(AgentRadarArchive.self, from: $0) }
+        sessions = (archive?.sessions ?? []).reduce(into: [:]) { $0[$1.id] = $1 }
+        pruneExpiredCompletions()
+        updateCount()
+    }
+
+    func apply(_ update: AgentRadarSourceUpdate) {
+        switch update {
+        case .availability(let connected):
+            isConnected = connected
+            if !connected {
+                for id in Array(sessions.keys) {
+                    guard var session = sessions[id] else { continue }
+                    session.sourceIsLive = false
+                    sessions[id] = session
+                }
+            }
+        case .heartbeat:
+            isConnected = true
+            return
+        case .snapshot(let sources):
+            isConnected = true
+            applySnapshot(sources)
+        case .event(let event):
+            isConnected = true
+            applyEvent(event)
+        }
+        pruneExpiredCompletions()
+        updateCount()
+        saveArchive()
+    }
+
+    func displayFrame() -> AgentRadarFrame {
+        pruneExpiredCompletions()
+        let candidates = sessions.values
+            .filter(isDisplayable)
+            .sorted(by: precedes)
+        let selected = Array(candidates.prefix(9))
+        let selectedIDs = Set(selected.map(\.id))
+        hiddenSessionCount = max(0, candidates.count - selected.count)
+        var nextSlots = slotAssignments.map { id in id.flatMap { selectedIDs.contains($0) ? $0 : nil } }
+
+        for session in selected where !nextSlots.contains(session.id) {
+            if let emptyIndex = nextSlots.firstIndex(where: { $0 == nil }) {
+                nextSlots[emptyIndex] = session.id
+            }
+        }
+        slotAssignments = nextSlots
+
+        let byID = Dictionary(uniqueKeysWithValues: selected.map { ($0.id, $0) })
+        return AgentRadarFrame(slots: nextSlots.map { id in
+            guard let id, let session = byID[id] else { return nil }
+            let state = isConnected || session.state == .completed || session.state == .failed
+                ? session.state
+                : .unknown
+            return AgentRadarDot(
+                sessionID: id,
+                state: state,
+                acknowledged: session.acknowledgedSignalID == session.signalID,
+                signalID: session.signalID
+            )
+        })
+    }
+
+    func acknowledgeVisibleActionable(in frame: AgentRadarFrame) {
+        for dot in frame.slots.compactMap({ $0 }) where dot.state == .attention || dot.state == .failed {
+            guard var session = sessions[dot.sessionID], let signalID = dot.signalID,
+                  session.signalID == signalID else { continue }
+            session.acknowledgedSignalID = signalID
+            sessions[session.id] = session
+        }
+        updateCount()
+        saveArchive()
+    }
+
+    func reviewVisibleCompletions(in frame: AgentRadarFrame) {
+        for dot in frame.slots.compactMap({ $0 }) where dot.state == .completed {
+            guard var session = sessions[dot.sessionID], let signalID = dot.signalID,
+                  session.signalID == signalID else { continue }
+            session.reviewedSignalID = signalID
+            sessions[session.id] = session
+        }
+        updateCount()
+        saveArchive()
+    }
+
+    func resolveVisibleFailures(in frame: AgentRadarFrame) {
+        for dot in frame.slots.compactMap({ $0 }) where dot.state == .failed {
+            guard var session = sessions[dot.sessionID], let signalID = dot.signalID,
+                  session.signalID == signalID else { continue }
+            session.resolvedSignalID = signalID
+            sessions[session.id] = session
+        }
+        updateCount()
+        saveArchive()
+    }
+
+    private func applySnapshot(_ sources: [AgentRadarSourceSession]) {
+        let previous = sessions
+        var reconciled: [String: AgentRadarSession] = [:]
+
+        for source in sources {
+            if let old = previous[source.id],
+               source.state == .unknown,
+               old.state == .completed || old.state == .failed,
+               !isExpired(old) {
+                var retained = old
+                retained.sourceIsLive = source.isLive
+                retained.updatedAt = Date()
+                reconciled[source.id] = retained
+                continue
+            }
+            reconciled[source.id] = projectedSession(source, previous: previous[source.id])
+        }
+
+        for (id, old) in previous where old.state == .completed || old.state == .failed {
+            if reconciled[id] == nil && !isExpired(old) { reconciled[id] = old }
+        }
+        sessions = reconciled
+    }
+
+    private func applyEvent(_ event: AgentRadarSourceEvent) {
+        switch event {
+        case .upsert(let source):
+            guard source.isRelevant else {
+                sessions.removeValue(forKey: source.id)
+                return
+            }
+            if let old = sessions[source.id], source.state == .unknown,
+               old.state == .completed || old.state == .failed, !isExpired(old) {
+                var retained = old
+                retained.sourceIsLive = source.isLive
+                retained.updatedAt = Date()
+                sessions[source.id] = retained
+            } else {
+                sessions[source.id] = projectedSession(source, previous: sessions[source.id])
+            }
+        case .lost(let id):
+            guard var session = sessions[id] else { return }
+            if session.state != .completed && session.state != .failed { session.state = .unknown }
+            session.sourceIsLive = true
+            session.kind = nil
+            session.updatedAt = Date()
+            sessions[id] = session
+        case .finished(let id):
+            guard var session = sessions[id] else { return }
+            if session.state != .completed && session.state != .failed { session.state = .unknown }
+            session.sourceIsLive = false
+            session.kind = nil
+            session.updatedAt = Date()
+            sessions[id] = session
+        case .removed(let id):
+            if let existing = sessions[id], existing.state == .completed || existing.state == .failed, !isExpired(existing) {
+                var retained = existing
+                retained.sourceIsLive = false
+                sessions[id] = retained
+            } else {
+                sessions.removeValue(forKey: id)
+            }
+        }
+    }
+
+    private func projectedSession(
+        _ source: AgentRadarSourceSession,
+        previous: AgentRadarSession?
+    ) -> AgentRadarSession {
+        let state = source.state
+        let signalID: String?
+        if state == .unknown {
+            signalID = nil
+        } else if source.revision == nil,
+                  previous?.state == state,
+                  previous?.kind == source.kind {
+            signalID = previous?.signalID ?? "\(source.id)|\(state.rawValue)|\(source.kind ?? "")"
+        } else {
+            signalID = "\(source.id)|\(state.rawValue)|\(source.revision ?? "")|\(source.kind ?? "")"
+        }
+        let sameSignal = signalID != nil && signalID == previous?.signalID
+        let now = Date()
+        let completedUntil: Date?
+        if state == .completed {
+            completedUntil = sameSignal
+                ? previous?.completedUntil
+                : source.changedAt?.addingTimeInterval(completedRetention)
+                    ?? now.addingTimeInterval(completedRetention)
+        } else {
+            completedUntil = nil
+        }
+        return AgentRadarSession(
+            id: source.id,
+            state: state,
+            kind: source.kind,
+            signalID: signalID,
+            acknowledgedSignalID: sameSignal ? previous?.acknowledgedSignalID : nil,
+            reviewedSignalID: sameSignal ? previous?.reviewedSignalID : nil,
+            resolvedSignalID: sameSignal ? previous?.resolvedSignalID : nil,
+            completedUntil: completedUntil,
+            changedAt: source.changedAt,
+            sourceIsLive: source.isLive,
+            isRelevant: source.isRelevant,
+            updatedAt: now
+        )
+    }
+
+    private func isDisplayable(_ session: AgentRadarSession) -> Bool {
+        guard session.isRelevant else { return false }
+        switch session.state {
+        case .failed:
+            return session.resolvedSignalID != session.signalID
+        case .running, .attention, .unknown:
+            return session.sourceIsLive || !isConnected
+        case .completed:
+            return session.reviewedSignalID != session.signalID && !isExpired(session)
+        }
+    }
+
+    private func precedes(_ lhs: AgentRadarSession, _ rhs: AgentRadarSession) -> Bool {
+        let leftRank = priority(lhs)
+        let rightRank = priority(rhs)
+        if leftRank != rightRank { return leftRank < rightRank }
+        if let leftTime = lhs.changedAt, let rightTime = rhs.changedAt, leftTime != rightTime { return leftTime < rightTime }
+        return lhs.id < rhs.id
+    }
+
+    private func priority(_ session: AgentRadarSession) -> Int {
+        switch session.state {
+        case .failed: return session.resolvedSignalID == session.signalID ? 7 : (session.acknowledgedSignalID == session.signalID ? 3 : 0)
+        case .attention: return session.acknowledgedSignalID == session.signalID ? 3 : 1
+        case .completed: return 4
+        case .running: return 5
+        case .unknown: return 6
+        }
+    }
+
+    private func isExpired(_ session: AgentRadarSession) -> Bool {
+        session.state == .completed && (session.completedUntil ?? .distantPast) <= Date()
+    }
+
+    private func pruneExpiredCompletions() {
+        sessions = sessions.filter { _, session in !isExpired(session) }
+    }
+
+    private func updateCount() {
+        sessionCount = sessions.values.filter(isDisplayable).count
+    }
+
+    private func saveArchive() {
+        let directory = archiveURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let archive = AgentRadarArchive(sessions: Array(sessions.values))
+        guard let data = try? JSONEncoder().encode(archive) else { return }
+        try? data.write(to: archiveURL, options: .atomic)
+    }
+
+}
+
+enum AgentRadarRenderer {
+    private static let dotRadius: CGFloat = 5
+    private static let centers: [CGFloat] = [12, 32, 52]
+
+    static func makeBitmap(frame: AgentRadarFrame, attentionIntensity: Double = 1) -> NSBitmapImageRep? {
+        let side = 64
+        guard frame.slots.count == 9,
+              let bitmap = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: side,
+                pixelsHigh: side,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+              ), let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphics
+        let context = graphics.cgContext
+        context.setFillColor(NSColor.black.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+
+        // Match the N3 family renderer's source orientation. DeviceController
+        // still applies the adapter's separate 180-degree correction before JPEG encoding.
+        context.saveGState()
+        context.translateBy(x: CGFloat(side) / 2, y: CGFloat(side) / 2)
+        context.rotate(by: .pi / 2)
+        context.translateBy(x: -CGFloat(side) / 2, y: -CGFloat(side) / 2)
+
+        for (index, dot) in frame.slots.enumerated() {
+            guard let dot else { continue }
+            let row = index / 3
+            let column = index % 3
+            let intensity = (dot.state == .attention || dot.state == .failed) && !dot.acknowledged
+                ? max(0.2, min(1, attentionIntensity))
+                : 1
+            let color = color(for: dot.state, intensity: intensity)
+            context.setFillColor(color.cgColor)
+            let center = CGPoint(x: centers[column], y: centers[row])
+            context.fillEllipse(in: CGRect(
+                x: center.x - dotRadius,
+                y: center.y - dotRadius,
+                width: dotRadius * 2,
+                height: dotRadius * 2
+            ))
+        }
+
+        context.restoreGState()
+        NSGraphicsContext.restoreGraphicsState()
+        return bitmap
+    }
+
+    private static func color(for state: AgentRadarState, intensity: Double) -> NSColor {
+        let base: (CGFloat, CGFloat, CGFloat)
+        switch state {
+        case .running: base = (54, 201, 120)
+        case .completed: base = (83, 156, 255)
+        case .attention: base = (255, 179, 64)
+        case .failed: base = (239, 68, 68)
+        case .unknown: base = (136, 136, 136)
+        }
+        let scale = CGFloat(intensity / 255)
+        return NSColor(
+            calibratedRed: base.0 * scale,
+            green: base.1 * scale,
+            blue: base.2 * scale,
+            alpha: 1
+        )
+    }
+
+    static func breathingFrames(for frame: AgentRadarFrame, count: Int = 18) -> [NSBitmapImageRep] {
+        guard count > 0 else { return [] }
+        return (0..<count).compactMap { index in
+            let phase = Double(index) / Double(count)
+            let intensity = 0.2 + 0.8 * (0.5 - 0.5 * cos(phase * 2 * .pi))
+            return makeBitmap(frame: frame, attentionIntensity: intensity)
+        }
+    }
+
+    static let benchmarkFrame = AgentRadarFrame(slots: [
+        AgentRadarDot(sessionID: "benchmark-running", state: .running, acknowledged: false, signalID: nil),
+        nil,
+        AgentRadarDot(sessionID: "benchmark-completed", state: .completed, acknowledged: false, signalID: nil),
+        nil,
+        AgentRadarDot(sessionID: "benchmark-attention", state: .attention, acknowledged: false, signalID: "benchmark-attention"),
+        nil,
+        AgentRadarDot(sessionID: "benchmark-failed", state: .failed, acknowledged: false, signalID: "benchmark-failed"),
+        nil,
+        AgentRadarDot(sessionID: "benchmark-unknown", state: .unknown, acknowledged: false, signalID: nil),
+    ])
+}

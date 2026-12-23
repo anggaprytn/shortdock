@@ -31,9 +31,11 @@ struct MainView: View {
     @State private var showingIconImporter = false
     @State private var showingNewProfile = false
     @State private var newProfileName = "Profile"
+    @State private var pendingArtworkSlot: LCDArtworkSlot?
+    @State private var pageToDeleteID: String?
 
     private var selected: ControlProfile { model.control(model.selectedControlID) }
-    private var selectedIsLCD: Bool { model.selectedControlID.hasPrefix("key") }
+    private var selectedIsLCD: Bool { PadPage.isLCDKey(model.selectedControlID) }
     private var previewTitle: String {
         let title = selected.title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty { return String(title.prefix(6)) }
@@ -56,9 +58,13 @@ struct MainView: View {
         .fileImporter(isPresented: $showingIconImporter, allowedContentTypes: [.image], allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
-                if let url = urls.first { model.importIcon(from: url, for: model.selectedControlID) }
+                if let url = urls.first, let slot = pendingArtworkSlot {
+                    model.importIcon(from: url, for: slot)
+                }
+                pendingArtworkSlot = nil
             case .failure(let error):
                 model.activity = "Image selection failed: \(error.localizedDescription)"
+                pendingArtworkSlot = nil
             }
         }
         .alert("Create a profile", isPresented: $showingNewProfile) {
@@ -67,6 +73,22 @@ struct MainView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Profiles are stored in Application Support/ShortDock.")
+        }
+        .confirmationDialog(
+            "Delete this page?",
+            isPresented: Binding(
+                get: { pageToDeleteID != nil },
+                set: { if !$0 { pageToDeleteID = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete page", role: .destructive) {
+                if let pageToDeleteID { model.removePage(pageToDeleteID) }
+                pageToDeleteID = nil
+            }
+            Button("Cancel", role: .cancel) { pageToDeleteID = nil }
+        } message: {
+            Text("Actions and artwork saved on this page will be removed from the profile.")
         }
         .preferredColorScheme(.dark)
     }
@@ -100,18 +122,50 @@ struct MainView: View {
 
     private var devicePanel: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Mirabox N3")
-                .font(.system(size: 17, weight: .semibold, design: .rounded))
+            HStack(spacing: 10) {
+                Text("Mirabox N3")
+                    .font(.system(size: 17, weight: .semibold, design: .rounded))
+                Spacer(minLength: 8)
+                Picker("Page", selection: Binding(
+                    get: { model.profile.activePageID },
+                    set: { model.setActivePage($0) }
+                )) {
+                    ForEach(model.profile.pages) { page in
+                        Text(page.name).tag(page.id)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 112)
+                .accessibilityLabel("Active page")
+                Button { model.addPage() } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Add page")
+                Button {
+                    pageToDeleteID = model.profile.activePageID
+                } label: {
+                    Image(systemName: "minus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.profile.pages.count <= 1)
+                .help("Delete current page")
+            }
 
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
                 ForEach(1...6, id: \.self) { key in
                     let id = "key\(key)"
+                    let control = model.control(id)
                     ControlTile(
                         index: "\(key)",
-                        title: model.control(id).title,
+                        title: control.title,
                         iconURL: model.iconURL(for: id),
-                        actionKind: model.control(id).action,
-                        isSelected: model.selectedControlID == id
+                        actionKind: control.action,
+                        isSelected: model.selectedControlID == id,
+                        agentRadarImage: model.agentRadarPreview,
+                        showsAgentRadar: control.agentRadarEnabled && model.agentRadarHasActivity
                     ) { model.selectControl(id) }
                 }
             }
@@ -189,6 +243,7 @@ struct MainView: View {
 
             if selectedIsLCD {
                 iconEditor
+                agentRadarEditor
             }
 
             DeviceEventSummary(device: model.device)
@@ -200,7 +255,7 @@ struct MainView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 Spacer(minLength: 8)
-                DeviceConnectionButton(device: model.device, title: "Sync configured keys") {
+                DeviceConnectionButton(device: model.device, title: "Sync current page") {
                     model.syncConfiguredImages()
                 }
                     .buttonStyle(.borderedProminent)
@@ -278,6 +333,11 @@ struct MainView: View {
                 }
             }
             .padding(.top, 5)
+        case .previousPage, .nextPage:
+            Text("Changes the active LCD page when this control is pressed.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .padding(.top, 5)
         }
     }
 
@@ -286,7 +346,12 @@ struct MainView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.black.opacity(0.25))
-                if let url = model.iconURL(for: model.selectedControlID), let image = NSImage(contentsOf: url) {
+                if selected.agentRadarEnabled, model.agentRadarHasActivity, let radarImage = model.agentRadarPreview {
+                    Image(nsImage: radarImage)
+                        .resizable()
+                        .interpolation(.none)
+                        .frame(width: 60, height: 60)
+                } else if let url = model.iconURL(for: model.selectedControlID), let image = NSImage(contentsOf: url) {
                     Image(nsImage: image)
                         .resizable()
                         .scaledToFit()
@@ -306,7 +371,10 @@ struct MainView: View {
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
             VStack(alignment: .leading, spacing: 7) {
-                Button("Choose image…") { showingIconImporter = true }
+                Button("Choose image…") {
+                    pendingArtworkSlot = model.artworkSlot(for: model.selectedControlID)
+                    showingIconImporter = pendingArtworkSlot != nil
+                }
                     .buttonStyle(.bordered)
                 DeviceConnectionButton(device: model.device, title: "Upload text art") {
                     model.uploadSelectedArt()
@@ -316,6 +384,78 @@ struct MainView: View {
             Spacer(minLength: 0)
         }
         .padding(.vertical, 4)
+    }
+
+    private var agentRadarEditor: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Toggle(isOn: Binding(
+                get: { selected.agentRadarEnabled },
+                set: { model.setAgentRadarEnabled($0, for: model.selectedControlID) }
+            )) {
+                Label("Agent Radar", systemImage: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(model.radarBenchmarkRunning)
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(model.agentRadarConnected ? Color.green : Color.secondary)
+                    .frame(width: 6, height: 6)
+                Text(model.agentRadarConnected
+                    ? "Herdr Core · \(model.agentRadarSessionCount) sessions"
+                    : "Waiting for Herdr Core")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                if model.agentRadarHiddenSessionCount > 0 {
+                    Text("· \(model.agentRadarHiddenSessionCount) hidden")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            if selected.agentRadarEnabled {
+                Text("Only Herdr-reported sessions are shown; idle states stay gray.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                if model.agentRadarHasCompletedResults {
+                    Button("Mark visible results reviewed") { model.markVisibleCompletionsReviewed() }
+                        .buttonStyle(.link)
+                        .font(.system(size: 10, weight: .medium))
+                }
+                if model.agentRadarHasFailures {
+                    Button("Mark visible failures resolved") { model.resolveVisibleFailures() }
+                        .buttonStyle(.link)
+                        .font(.system(size: 10, weight: .medium))
+                }
+                HStack {
+                    if model.radarBenchmarkRunning {
+                        Button("Stop breathing benchmark") { model.cancelRadarAnimationBenchmark() }
+                            .buttonStyle(.link)
+                            .font(.system(size: 10, weight: .medium))
+                    } else {
+                        Menu("Benchmark breathing") {
+                            ForEach([2, 4, 6, 8], id: \.self) { fps in
+                                Button("\(fps) fps · 6 seconds") {
+                                    model.startRadarAnimationBenchmark(fps: fps)
+                                }
+                            }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .font(.system(size: 10, weight: .medium))
+                        .disabled(!model.device.isConnected)
+                    }
+                    Spacer()
+                }
+                if let status = model.radarBenchmarkStatus {
+                    Text(status)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.top, 2)
     }
 
     private var profileChooser: some View {
@@ -474,6 +614,8 @@ private struct ControlTile: View {
     let iconURL: URL?
     let actionKind: ActionKind
     let isSelected: Bool
+    let agentRadarImage: NSImage?
+    let showsAgentRadar: Bool
     let onSelect: () -> Void
 
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -488,7 +630,12 @@ private struct ControlTile: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(isSelected ? Color.cyan.opacity(0.10) : Color.black.opacity(0.28))
-                    if let iconURL, let image = NSImage(contentsOf: iconURL) {
+                    if showsAgentRadar, let agentRadarImage {
+                        Image(nsImage: agentRadarImage)
+                            .resizable()
+                            .interpolation(.none)
+                            .padding(8)
+                    } else if let iconURL, let image = NSImage(contentsOf: iconURL) {
                         Image(nsImage: image)
                             .resizable()
                             .scaledToFit()
