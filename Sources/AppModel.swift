@@ -31,6 +31,7 @@ final class AppModel: ObservableObject {
     private var pageTransitions = LCDPageTransitionCoordinator()
     private var radarBenchmarkTask: Task<Void, Never>?
     private var radarBenchmarkSlot: LCDArtworkSlot?
+    private var radarBenchmarkShouldRestoreArtwork = true
 
     init() {
         let initialNames = profiles.names()
@@ -87,7 +88,7 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             self.pageTransitions.disconnect()
             self.displayedRadarFrames.removeAll()
-            self.cancelRadarAnimationBenchmark()
+            self.cancelRadarAnimationBenchmark(restoreArtwork: false)
         }
         herdrProvider.onUpdate = { [weak self] update in
             // Herdr delivers a sequence-ordered stream on one serial queue. Keep
@@ -169,6 +170,7 @@ final class AppModel: ObservableObject {
 
         radarBenchmarkRunning = true
         radarBenchmarkSlot = slot
+        radarBenchmarkShouldRestoreArtwork = true
         radarBenchmarkStatus = "Testing \(fps) fps for two 3-second cycles…"
         radarBenchmarkTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -185,7 +187,8 @@ final class AppModel: ObservableObject {
                 guard elapsed < duration,
                       self.profile.id == profileID,
                       self.profile.activePageID == pageID,
-                      self.device.isConnected else { break }
+                      self.device.isConnected,
+                      self.pageTransitions.isReady(profileID: profileID, pageID: pageID) else { break }
 
                 let phase = elapsed.truncatingRemainder(dividingBy: 3) / 3
                 let frameIndex = min(frames.count - 1, Int(phase * Double(frames.count)))
@@ -209,14 +212,17 @@ final class AppModel: ObservableObject {
             self.radarBenchmarkTask = nil
             self.radarBenchmarkSlot = nil
             self.radarBenchmarkStatus = "HID writes accepted: \(sent) · failed: \(failed) · slowest \(Int((slowestWrite * 1000).rounded())) ms"
-            if self.profile.id == profileID && self.profile.activePageID == pageID {
+            let shouldRestoreArtwork = self.radarBenchmarkShouldRestoreArtwork
+            self.radarBenchmarkShouldRestoreArtwork = true
+            if shouldRestoreArtwork && self.profile.id == profileID && self.profile.activePageID == pageID {
                 self.syncConfiguredImages(pageID: pageID)
             }
         }
     }
 
-    func cancelRadarAnimationBenchmark() {
+    func cancelRadarAnimationBenchmark(restoreArtwork: Bool = true) {
         guard radarBenchmarkRunning else { return }
+        radarBenchmarkShouldRestoreArtwork = restoreArtwork
         radarBenchmarkTask?.cancel()
         radarBenchmarkStatus = "Stopping benchmark…"
     }
@@ -260,7 +266,7 @@ final class AppModel: ObservableObject {
 
     func setActivePage(_ pageID: String) {
         guard profile.selectPage(pageID) else { return }
-        cancelRadarAnimationBenchmark()
+        cancelRadarAnimationBenchmark(restoreArtwork: false)
         selectedControlID = "key1"
         persist()
         syncConfiguredImages()
@@ -289,7 +295,7 @@ final class AppModel: ObservableObject {
     }
 
     func createProfile(named name: String = "Profile") {
-        cancelRadarAnimationBenchmark()
+        cancelRadarAnimationBenchmark(restoreArtwork: false)
         profile = profiles.create(named: name)
         UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         profileNames = profiles.names()
@@ -302,7 +308,7 @@ final class AppModel: ObservableObject {
 
     func loadProfile(_ name: String) {
         guard let loaded = profiles.load(named: name) else { return }
-        cancelRadarAnimationBenchmark()
+        cancelRadarAnimationBenchmark(restoreArtwork: false)
         profile = loaded
         UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         selectedControlID = "key1"
@@ -372,6 +378,7 @@ final class AppModel: ObservableObject {
     }
 
     func syncConfiguredImages(pageID requestedPageID: String? = nil) {
+        cancelRadarAnimationBenchmark(restoreArtwork: false)
         guard device.isConnected else { return }
         let profileID = profile.id
         let pageID = requestedPageID ?? profile.activePageID
