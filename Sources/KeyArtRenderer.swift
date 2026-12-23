@@ -49,7 +49,7 @@ enum KeyArtRenderer {
         context.setFillColor(NSColor(calibratedRed: 0.10, green: 0.15, blue: 0.22, alpha: 1).cgColor)
         context.fill(CGRect(x: 0, y: 0, width: side, height: side))
 
-        // The N3 family expects the source key image rotated by 90 degrees.
+        // The N3 family expects configured source artwork rotated by 90 degrees.
         context.saveGState()
         context.translateBy(x: CGFloat(side) / 2, y: CGFloat(side) / 2)
         context.rotate(by: .pi / 2)

@@ -11,8 +11,11 @@ swiftc \
   -parse-as-library \
   -target "${HOST_ARCH}-apple-macosx14.0" \
   -framework AppKit \
+  -framework Combine \
   "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/AgentRadar.swift" \
   "$ROOT_DIR/Sources/LCDPageTransition.swift" \
+  "$ROOT_DIR/Sources/LCDArtworkPipeline.swift" \
   "$ROOT_DIR/Sources/HIDInputParser.swift" \
   "$ROOT_DIR/Sources/KeyArtRenderer.swift" \
   "$ROOT_DIR/Sources/ShellCommandRunner.swift" \

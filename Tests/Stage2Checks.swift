@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -27,6 +28,8 @@ struct Stage2Checks {
         testPageSpecificAndGlobalControls()
         testPageTransitionSafety()
         testBlankLCDArtwork()
+        testAgentRadarJPEGPipelineOrientation()
+        testArtworkOrientationThroughJPEGPipeline()
         testShellExitAndTimeout()
         testShellCancellationAndConcurrency()
         testCancellationStopsDescendant()
@@ -186,6 +189,140 @@ struct Stage2Checks {
             return
         }
         expect(color.redComponent == 0 && color.greenComponent == 0 && color.blueComponent == 0, "empty LCD artwork is pure black")
+    }
+
+    private static func testArtworkOrientationThroughJPEGPipeline() {
+        guard let source = asymmetricArtworkFixture(),
+              let radarJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: source, sourceKind: .agentRadar),
+              let radarDecoded = NSBitmapImageRep(data: radarJPEG) else {
+            expect(false, "asymmetric artwork passes through the N3 JPEG pipeline")
+            return
+        }
+
+        // The panel rotates the dynamic output counterclockwise. The JPEG
+        // raster therefore needs the inverse clockwise corner order.
+        expectColor(radarDecoded, x: 8, y: 8, red: false, green: false, blue: true, "Agent Radar clockwise correction moves blue to top-left")
+        expectColor(radarDecoded, x: 55, y: 8, red: true, green: false, blue: false, "Agent Radar clockwise correction moves red to top-right")
+        expectColor(radarDecoded, x: 8, y: 55, red: true, green: true, blue: false, "Agent Radar clockwise correction moves yellow to bottom-left")
+        expectColor(radarDecoded, x: 55, y: 55, red: false, green: true, blue: false, "Agent Radar clockwise correction moves green to bottom-right")
+
+        let fixtureDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ShortDock-orientation-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: fixtureDirectory) }
+        let iconURL = fixtureDirectory.appendingPathComponent("asymmetric.png")
+        guard (try? FileManager.default.createDirectory(at: fixtureDirectory, withIntermediateDirectories: true)) != nil,
+              let png = source.representation(using: .png, properties: [:]),
+              (try? png.write(to: iconURL, options: .atomic)) != nil,
+              let configuredBitmap = KeyArtRenderer.makeBitmap(title: "", iconURL: iconURL),
+              let configuredJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: configuredBitmap, sourceKind: .configured),
+              let configuredDecoded = NSBitmapImageRep(data: configuredJPEG) else {
+            expect(false, "configured artwork passes through family transform, adapter correction, and JPEG")
+            return
+        }
+
+        // Preserve the existing configured-art path: its family renderer and
+        // N3 adapter correction still map the asymmetric source this way.
+        expectColor(configuredDecoded, x: 8, y: 8, red: false, green: false, blue: true, "configured top-left follows N3 orientation")
+        expectColor(configuredDecoded, x: 55, y: 8, red: true, green: false, blue: false, "configured top-right follows N3 orientation")
+        expectColor(configuredDecoded, x: 8, y: 55, red: true, green: true, blue: false, "configured bottom-left follows N3 orientation")
+        expectColor(configuredDecoded, x: 55, y: 55, red: false, green: true, blue: false, "configured bottom-right follows N3 orientation")
+    }
+
+    private static func testAgentRadarJPEGPipelineOrientation() {
+        guard let preview = AgentRadarRenderer.makeBitmap(frame: AgentRadarRenderer.benchmarkFrame),
+              let jpeg = LCDArtworkPipeline.makeDeviceJPEG(from: preview, sourceKind: .agentRadar),
+              let decoded = NSBitmapImageRep(data: jpeg) else {
+            expect(false, "asymmetric Agent Radar frame passes through the JPEG pipeline")
+            return
+        }
+
+        let probes: [(String, (NSColor) -> Double)] = [
+            ("running green", { Double($0.greenComponent - max($0.redComponent, $0.blueComponent)) }),
+            ("completed blue", { Double($0.blueComponent - max($0.redComponent, $0.greenComponent)) }),
+            ("attention amber", { Double(min($0.redComponent, $0.greenComponent) - $0.blueComponent) }),
+            ("failed red", { Double($0.redComponent - max($0.greenComponent, $0.blueComponent)) }),
+        ]
+        for (name, score) in probes {
+            guard let point = strongestPixel(in: preview, score: score),
+                  let expected = preview.colorAt(x: point.x, y: point.y)?.usingColorSpace(.deviceRGB),
+                  let actual = decoded.colorAt(x: preview.pixelsWide - 1 - point.y, y: point.x)?.usingColorSpace(.deviceRGB) else {
+                expect(false, "find \(name) in the asymmetric preview")
+                continue
+            }
+            let matches = abs(expected.redComponent - actual.redComponent) < 0.25
+                && abs(expected.greenComponent - actual.greenComponent) < 0.25
+                && abs(expected.blueComponent - actual.blueComponent) < 0.25
+            expect(matches, "JPEG clockwise correction preserves the \(name) preview slot")
+        }
+    }
+
+    private static func strongestPixel(
+        in bitmap: NSBitmapImageRep,
+        score: (NSColor) -> Double
+    ) -> (x: Int, y: Int)? {
+        var strongest: (x: Int, y: Int, score: Double)?
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                let value = score(color)
+                if strongest == nil || value > strongest!.score {
+                    strongest = (x, y, value)
+                }
+            }
+        }
+        guard let strongest, strongest.score > 0.1 else { return nil }
+        return (strongest.x, strongest.y)
+    }
+
+    private static func asymmetricArtworkFixture() -> NSBitmapImageRep? {
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 64,
+            pixelsHigh: 64,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+
+        for y in 0..<64 {
+            for x in 0..<64 {
+                let color: NSColor
+                switch (x < 20, y < 20) {
+                case (true, true): color = NSColor(calibratedRed: 1, green: 0, blue: 0, alpha: 1)
+                case (false, true): color = NSColor(calibratedRed: 0, green: 1, blue: 0, alpha: 1)
+                case (true, false): color = NSColor(calibratedRed: 0, green: 0, blue: 1, alpha: 1)
+                case (false, false): color = NSColor(calibratedRed: 1, green: 1, blue: 0, alpha: 1)
+                }
+                bitmap.setColor(color, atX: x, y: y)
+            }
+        }
+        return bitmap
+    }
+
+    private static func expectColor(
+        _ bitmap: NSBitmapImageRep,
+        x: Int,
+        y: Int,
+        red: Bool,
+        green: Bool,
+        blue: Bool,
+        _ label: String
+    ) {
+        guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else {
+            expect(false, label)
+            return
+        }
+        let matches = (color.redComponent > 0.7) == red
+            && (color.greenComponent > 0.7) == green
+            && (color.blueComponent > 0.7) == blue
+        if !matches {
+            fputs("\(label): sampled RGB \(color.redComponent),\(color.greenComponent),\(color.blueComponent)\n", stderr)
+        }
+        expect(matches, label)
     }
 
     private static func testHIDInputParser() {

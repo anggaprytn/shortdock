@@ -68,6 +68,7 @@ final class ShortDockAppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 struct MainView: View {
     @ObservedObject var model: AppModel
+    @State private var shellSettingsExpanded: Bool
     @Environment(\.openWindow) private var openWindow
     @AppStorage("ShortDock.appearance") private var appearanceValue = InterfaceAppearance.dark.rawValue
 
@@ -76,6 +77,11 @@ struct MainView: View {
     @State private var newProfileName = "Profile"
     @State private var pendingArtworkSlot: LCDArtworkSlot?
 
+    init(model: AppModel, initialShellSettingsExpanded: Bool = false) {
+        _model = ObservedObject(wrappedValue: model)
+        _shellSettingsExpanded = State(initialValue: initialShellSettingsExpanded)
+    }
+
     private var appearance: InterfaceAppearance {
         InterfaceAppearance(rawValue: appearanceValue) ?? .dark
     }
@@ -83,18 +89,20 @@ struct MainView: View {
     private var selected: ControlProfile { model.control(model.selectedControlID) }
     private var selectedIsLCD: Bool { PadPage.isLCDKey(model.selectedControlID) }
 
+    private var shellEditorHeight: CGFloat {
+        let commandLines = selected.shellCommand.components(separatedBy: .newlines)
+        let displayLines = commandLines.reduce(0) { total, line in
+            total + max(1, Int(ceil(Double(line.count) / 48)))
+        }
+        return min(132, max(48, CGFloat(displayLines) * 17 + 18))
+    }
+
     private var availableActionKinds: [ActionKind] {
         ActionKind.allCases.filter { kind in
             if kind == .pageNavigation { return model.selectedControlID.hasPrefix("button") }
             if kind == .previousPage || kind == .nextPage { return selected.action == kind }
             return true
         }
-    }
-
-    private var previewTitle: String {
-        let title = selected.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !title.isEmpty { return title }
-        return selected.action == .none ? "Add action" : selected.action.title
     }
 
     private var configuredIconImage: NSImage? {
@@ -119,20 +127,18 @@ struct MainView: View {
 
             GeometryReader { geometry in
                 let usableWidth = max(0, geometry.size.width - 18)
+                let inspectorWidth = min(max(usableWidth * 0.4, 350), 440)
+                let deviceWidth = max(0, usableWidth - inspectorWidth)
                 HStack(alignment: .top, spacing: 18) {
-                    ScrollView {
-                        devicePanel
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                    }
-                    .scrollIndicators(.automatic)
-                    .frame(width: usableWidth * 0.6, height: geometry.size.height)
+                    devicePanel(width: deviceWidth, height: geometry.size.height)
+                        .frame(width: deviceWidth, height: geometry.size.height, alignment: .topLeading)
 
                     ScrollView {
                         editorPanel
                             .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
                     .scrollIndicators(.automatic)
-                    .frame(width: usableWidth * 0.4, height: geometry.size.height)
+                    .frame(width: inspectorWidth, height: geometry.size.height)
                     .overlay(alignment: .leading) {
                         Rectangle()
                             .fill(Color(nsColor: .separatorColor).opacity(0.65))
@@ -222,46 +228,43 @@ struct MainView: View {
         }
     }
 
-    private var devicePanel: some View {
-        VStack(alignment: .leading, spacing: 13) {
+    private func devicePanel(width: CGFloat, height: CGFloat) -> some View {
+        let tileSide = min(
+            210,
+            min(max(72, (width - 58) / 3), max(72, (height - 356) / 2))
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Mirabox N3")
                     .font(.title2.weight(.semibold))
                     .tracking(-0.4)
-                Spacer()
-                Text("\(model.profile.visiblePages.count) pages · 6 keys each")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
             }
 
             pageTabs
 
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Spacer(minLength: 0)
-                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(132), spacing: 12), count: 3), spacing: 12) {
-                        ForEach(1...6, id: \.self) { key in
-                            let id = "key\(key)"
-                            let control = model.control(id)
-                            ControlTile(
-                                index: key,
-                                title: control.title,
-                                iconURL: model.iconURL(for: id),
-                                actionKind: control.action,
-                                isSelected: model.selectedControlID == id,
-                                agentRadarImage: model.agentRadarPreview,
-                                showsAgentRadar: control.agentRadarEnabled && model.agentRadarHasActivity
-                            ) {
-                                model.selectControl(id)
-                            }
+            VStack(alignment: .leading, spacing: 9) {
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(tileSide), spacing: 8), count: 3), spacing: 7) {
+                    ForEach(1...6, id: \.self) { key in
+                        let id = "key\(key)"
+                        let control = model.control(id)
+                        ControlTile(
+                            index: key,
+                            title: control.title,
+                            iconURL: model.iconURL(for: id),
+                            isSelected: model.selectedControlID == id,
+                            agentRadarImage: model.agentRadarPreview,
+                            showsAgentRadar: control.agentRadarEnabled && model.agentRadarHasActivity,
+                            side: tileSide
+                        ) {
+                            model.selectControl(id)
                         }
                     }
-                    Spacer(minLength: 0)
                 }
 
                 Divider()
 
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     ForEach(7...9, id: \.self) { button in
                         let id = "button\(button)"
                         let control = model.control(id)
@@ -277,7 +280,7 @@ struct MainView: View {
 
                 Divider()
 
-                HStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .top, spacing: 7) {
                     ForEach(1...3, id: \.self) { knob in
                         KnobPicker(knob: knob, selectedID: model.selectedControlID) {
                             model.selectControl($0)
@@ -285,7 +288,7 @@ struct MainView: View {
                     }
                 }
             }
-            .padding(14)
+            .padding(11)
             .background(Color(nsColor: .controlBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
@@ -309,7 +312,7 @@ struct MainView: View {
                 .tint(.cyan)
             }
             .padding(.horizontal, 2)
-            .padding(.top, 3)
+            .padding(.top, 1)
         }
     }
 
@@ -359,13 +362,13 @@ struct MainView: View {
     }
 
     private var editorPanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 11) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(controlName(model.selectedControlID))
                     .font(.title2.weight(.semibold))
                     .tracking(-0.35)
                 if selectedIsLCD {
-                    Text("Page \(activePageNumber) · \(model.profile.activePage.name)")
+                    Text(model.profile.activePage.name.isEmpty ? "Page \(activePageNumber)" : model.profile.activePage.name)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
@@ -399,14 +402,14 @@ struct MainView: View {
                 agentRadarEditor
             }
         }
-        .padding(.leading, 18)
-        .padding(.trailing, 4)
+        .padding(.leading, 14)
+        .padding(.trailing, 2)
         .padding(.vertical, 2)
     }
 
     @ViewBuilder
     private func inspectorSection<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(title)
                 .font(.headline)
             content()
@@ -444,35 +447,43 @@ struct MainView: View {
                 Button("Choose app…") { chooseApplication() }
             }
         case .shellCommand:
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 7) {
                 TextEditor(text: Binding(
                     get: { selected.shellCommand },
                     set: { value in model.updateControl(model.selectedControlID) { $0.shellCommand = value } }
                 ))
                 .font(.system(.callout, design: .monospaced))
                 .scrollContentBackground(.hidden)
-                .padding(6)
-                .frame(minHeight: 92)
+                .padding(5)
+                .frame(height: shellEditorHeight)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                Text("Runs in /bin/zsh as your macOS user while ShortDock is running.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    Text("Stop after")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Picker("Shell command timeout", selection: Binding(
-                        get: { selected.shellTimeoutSeconds ?? 60 },
-                        set: { timeout in model.updateControl(model.selectedControlID) { $0.shellTimeoutSeconds = timeout } }
-                    )) {
-                        Text("15 seconds").tag(15)
-                        Text("30 seconds").tag(30)
-                        Text("1 minute").tag(60)
-                        Text("2 minutes").tag(120)
-                        Text("5 minutes").tag(300)
+                DisclosureGroup("Advanced", isExpanded: $shellSettingsExpanded) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Runs in /bin/zsh as your macOS user while ShortDock is running.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("Timeout")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Picker("Timeout", selection: Binding(
+                                get: { selected.shellTimeoutSeconds ?? 60 },
+                                set: { timeout in model.updateControl(model.selectedControlID) { $0.shellTimeoutSeconds = timeout } }
+                            )) {
+                                Text("15 seconds").tag(15)
+                                Text("30 seconds").tag(30)
+                                Text("1 minute").tag(60)
+                                Text("2 minutes").tag(120)
+                                Text("5 minutes").tag(300)
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                            Spacer(minLength: 0)
+                        }
                     }
-                    .frame(width: 155)
                 }
+                .font(.callout.weight(.medium))
+                .tint(.secondary)
             }
         case .previousPage, .nextPage:
             Text("Changes the active LCD page when this button is pressed.")
@@ -493,15 +504,10 @@ struct MainView: View {
                     title: selected.title,
                     isEmpty: selected.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && configuredIconImage == nil
                 )
-                    .frame(width: 76, height: 76)
+                    .frame(width: 62, height: 62)
                     .accessibilityLabel("Configured LCD artwork")
 
-                VStack(alignment: .leading, spacing: 9) {
-                    Text(selected.title.isEmpty ? "No key label" : selected.title)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(selected.title.isEmpty ? .secondary : .primary)
-                        .lineLimit(2)
-
+                VStack(alignment: .leading, spacing: 7) {
                     Button("Choose image…") {
                         pendingArtworkSlot = model.artworkSlot(for: model.selectedControlID)
                         showingIconImporter = pendingArtworkSlot != nil
@@ -520,12 +526,12 @@ struct MainView: View {
 
     private var agentRadarEditor: some View {
         inspectorSection(title: "Agent Radar") {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
                 Toggle(isOn: Binding(
                     get: { selected.agentRadarEnabled },
                     set: { model.setAgentRadarEnabled($0, for: model.selectedControlID) }
                 )) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("Adaptive display")
                             .font(.callout.weight(.medium))
                         Text("Live session state appears separately from configured artwork.")
@@ -534,7 +540,7 @@ struct MainView: View {
                     }
                 }
                 .toggleStyle(.switch)
-                .controlSize(.regular)
+                .controlSize(.small)
                 .disabled(model.radarBenchmarkRunning)
 
                 HStack(alignment: .top, spacing: 12) {
@@ -542,7 +548,7 @@ struct MainView: View {
                         image: selected.agentRadarEnabled && model.agentRadarHasActivity ? model.agentRadarPreview : nil,
                         emptyLabel: selected.agentRadarEnabled ? "Waiting" : "Off"
                     )
-                    .frame(width: 76, height: 76)
+                    .frame(width: 62, height: 62)
                     .accessibilityLabel("Live Agent Radar output")
 
                     VStack(alignment: .leading, spacing: 5) {
@@ -559,8 +565,8 @@ struct MainView: View {
                                 .foregroundStyle(.secondary)
                         }
                         if model.agentRadarHiddenSessionCount > 0 {
-                            Text("\(model.agentRadarHiddenSessionCount) additional sessions hidden")
-                                .font(.callout)
+                            Text("+\(model.agentRadarHiddenSessionCount) hidden")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -595,7 +601,12 @@ struct MainView: View {
         case .launchApp:
             return control.appPath.isEmpty ? "Open app" : URL(fileURLWithPath: control.appPath).deletingPathExtension().lastPathComponent
         case .shellCommand:
-            return "Shell command"
+            let firstLine = control.shellCommand
+                .split(whereSeparator: \.isNewline)
+                .first
+                .map(String.init) ?? ""
+            let concise = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            return concise.isEmpty ? "Command" : String(concise.prefix(16))
         case .previousPage:
             return "Previous page"
         case .nextPage:
@@ -666,17 +677,16 @@ private struct ControlTile: View {
     let index: Int
     let title: String
     let iconURL: URL?
-    let actionKind: ActionKind
     let isSelected: Bool
     let agentRadarImage: NSImage?
     let showsAgentRadar: Bool
+    let side: CGFloat
     let onSelect: () -> Void
 
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var hasConfiguredArtwork: Bool { !trimmedTitle.isEmpty || iconURL != nil }
     private var caption: String {
-        if !trimmedTitle.isEmpty { return trimmedTitle }
-        if actionKind != .none { return actionKind.shortTitle }
+        if !trimmedTitle.isEmpty, iconURL != nil { return trimmedTitle }
         return "Key \(index)"
     }
 
@@ -711,7 +721,7 @@ private struct ControlTile: View {
                         .padding(10)
                     }
                 }
-                .aspectRatio(1, contentMode: .fit)
+                .frame(width: side, height: side)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -722,6 +732,7 @@ private struct ControlTile: View {
                     .font(.callout.weight(isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.78))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity)
             }
             .contentShape(Rectangle())
@@ -1079,19 +1090,5 @@ private struct MenuBarStatusView: View {
         Button("Open configuration") { openWindow(id: "main") }
         Button("Open Activity") { openWindow(id: "activity") }
         Button("Quit ShortDock") { NSApp.terminate(nil) }
-    }
-}
-
-private extension ActionKind {
-    var shortTitle: String {
-        switch self {
-        case .none: return "No action"
-        case .shortcut: return "Shortcut"
-        case .launchApp: return "Open app"
-        case .shellCommand: return "Shell command"
-        case .previousPage: return "Previous page"
-        case .nextPage: return "Next page"
-        case .pageNavigation: return "Page navigation"
-        }
     }
 }

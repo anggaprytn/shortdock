@@ -252,7 +252,7 @@ final class AppModel: ObservableObject {
 
     private func sendBenchmarkFrame(_ bitmap: NSBitmapImageRep, to key: Int) async -> Bool {
         await withCheckedContinuation { continuation in
-            let queued = device.uploadArtwork(bitmap, to: key) { succeeded in
+            let queued = device.uploadArtwork(bitmap, to: key, sourceKind: .agentRadar) { succeeded in
                 continuation.resume(returning: succeeded)
             }
             if !queued { continuation.resume(returning: false) }
@@ -421,13 +421,13 @@ final class AppModel: ObservableObject {
             if control.agentRadarEnabled, !radarFrame.isEmpty {
                 if let bitmap = AgentRadarRenderer.makeBitmap(frame: radarFrame) {
                     let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
-                    images.append(LCDArtworkUpload(key: key, bitmap: bitmap))
+                    images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .agentRadar))
                     radarSlots[slot] = radarFrame
                     continue
                 }
             }
             if let bitmap = baseArtwork(for: key, pageID: pageID) ?? KeyArtRenderer.makeBlankBitmap() {
-                images.append(LCDArtworkUpload(key: key, bitmap: bitmap))
+                images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .configured))
             }
         }
 
@@ -472,7 +472,7 @@ final class AppModel: ObservableObject {
             activity = "Could not render a 64 × 64 JPEG for key \(key)"
             return
         }
-        let queued = device.uploadArtwork(bitmap, to: key) { [weak self] succeeded in
+        let queued = device.uploadArtwork(bitmap, to: key, sourceKind: .configured) { [weak self] succeeded in
             guard let self, self.profile.id == profileID, self.profile.activePageID == pageID else { return }
             self.activity = succeeded ? "Sent key art to key \(key)" : "Could not send key art to key \(key)"
         }
@@ -506,14 +506,14 @@ final class AppModel: ObservableObject {
             if frame.isEmpty {
                 guard displayedRadarFrames.removeValue(forKey: slot) != nil else { continue }
                 guard let bitmap = baseArtwork(for: key, pageID: slot.pageID) else { continue }
-                _ = device.uploadArtwork(bitmap, to: key)
+                _ = device.uploadArtwork(bitmap, to: key, sourceKind: .configured)
                 continue
             }
             guard displayedRadarFrames[slot] != frame,
                   let bitmap = AgentRadarRenderer.makeBitmap(frame: frame) else { continue }
             let profileID = slot.profileID
             let pageID = slot.pageID
-            if device.uploadArtwork(bitmap, to: key, completion: { [weak self] succeeded in
+            if device.uploadArtwork(bitmap, to: key, sourceKind: .agentRadar, completion: { [weak self] succeeded in
                 guard let self, self.profile.id == profileID, self.profile.activePageID == pageID else { return }
                 if !succeeded { self.displayedRadarFrames.removeValue(forKey: slot) }
             }) {

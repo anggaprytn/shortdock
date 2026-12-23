@@ -367,8 +367,7 @@ enum AgentRadarRenderer {
         context.setFillColor(NSColor.black.cgColor)
         context.fill(CGRect(x: 0, y: 0, width: side, height: side))
 
-        // Match the N3 family renderer's source orientation. DeviceController
-        // still applies the adapter's separate 180-degree correction before JPEG encoding.
+        // This is the preview's LCD raster. JPEG preparation must preserve it.
         context.saveGState()
         context.translateBy(x: CGFloat(side) / 2, y: CGFloat(side) / 2)
         context.rotate(by: .pi / 2)

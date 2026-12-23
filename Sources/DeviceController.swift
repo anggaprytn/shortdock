@@ -202,13 +202,18 @@ final class DeviceController: ObservableObject {
     /// Returns true when the encoded image was accepted into the ordered HID
     /// queue. The asynchronous status reports whether the OS accepted the write.
     @discardableResult
-    func uploadArtwork(_ bitmap: NSBitmapImageRep, to key: Int, completion: (@MainActor (Bool) -> Void)? = nil) -> Bool {
+    func uploadArtwork(
+        _ bitmap: NSBitmapImageRep,
+        to key: Int,
+        sourceKind: LCDArtworkSourceKind,
+        completion: (@MainActor (Bool) -> Void)? = nil
+    ) -> Bool {
         guard (1...6).contains(key) else { return false }
         guard let activeDevice, let generation = activeOutputGeneration else {
             status = "Connect the device before uploading an icon"
             return false
         }
-        guard let data = makeDeviceJPEG(from: bitmap), data.count <= 65_535 else {
+        guard let data = makeDeviceJPEG(from: bitmap, sourceKind: sourceKind), data.count <= 65_535 else {
             status = "Could not prepare a 64 × 64 JPEG for key \(key)"
             return false
         }
@@ -260,7 +265,7 @@ final class DeviceController: ObservableObject {
         var reportBatches: [[[UInt8]]] = []
         reportBatches.reserveCapacity(6)
         for upload in uploads.sorted(by: { $0.key < $1.key }) {
-            guard let data = makeDeviceJPEG(from: upload.bitmap), data.count <= 65_535 else {
+            guard let data = makeDeviceJPEG(from: upload.bitmap, sourceKind: upload.sourceKind), data.count <= 65_535 else {
                 status = "Could not prepare key art for key \(upload.key)"
                 return false
             }
@@ -298,30 +303,8 @@ final class DeviceController: ObservableObject {
         return true
     }
 
-    private func makeDeviceJPEG(from bitmap: NSBitmapImageRep) -> Data? {
-        guard let source = bitmap.cgImage else { return nil }
-        let side = 64
-        guard let context = CGContext(
-            data: nil,
-            width: side,
-            height: side,
-            bitsPerComponent: 8,
-            bytesPerRow: side * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-
-        // Keep the N3-specific correction in the adapter, after family rendering
-        // and before JPEG encoding. The preview and source asset remain untouched.
-        context.translateBy(x: CGFloat(side), y: CGFloat(side))
-        context.rotate(by: .pi)
-        context.draw(source, in: CGRect(x: 0, y: 0, width: side, height: side))
-
-        guard let corrected = context.makeImage() else { return nil }
-        return NSBitmapImageRep(cgImage: corrected).representation(
-            using: .jpeg,
-            properties: [.compressionFactor: 0.88]
-        )
+    private func makeDeviceJPEG(from bitmap: NSBitmapImageRep, sourceKind: LCDArtworkSourceKind) -> Data? {
+        LCDArtworkPipeline.makeDeviceJPEG(from: bitmap, sourceKind: sourceKind)
     }
 
     fileprivate func attach(_ device: IOHIDDevice) {
@@ -495,6 +478,7 @@ final class DeviceController: ObservableObject {
 struct LCDArtworkUpload {
     let key: Int
     let bitmap: NSBitmapImageRep
+    let sourceKind: LCDArtworkSourceKind
 }
 
 private func deviceMatched(_ context: UnsafeMutableRawPointer?, _ result: IOReturn, _ sender: UnsafeMutableRawPointer?, _ device: IOHIDDevice) {

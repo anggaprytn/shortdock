@@ -26,16 +26,47 @@ struct RenderUIReview {
         let model = AppModel(previewProfile: profile)
         model.setPreviewRadarFrame(reviewRadarFrame())
 
-        try setAppearance("dark")
-        model.selectControl("key2")
-        try render(MainView(model: model), width: 1160, height: 800, appearance: .darkAqua, to: output.appendingPathComponent("main-dark-radar.png"))
-
-        try setAppearance("light")
-        try render(MainView(model: model), width: 1160, height: 800, appearance: .aqua, to: output.appendingPathComponent("main-light-radar.png"))
+        let windowSizes: [(String, CGFloat, CGFloat)] = [
+            ("small", 960, 680),
+            ("default", 1160, 800),
+            ("large", 1440, 980),
+        ]
+        for (appearanceName, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            try setAppearance(appearanceName)
+            for (sizeName, width, height) in windowSizes {
+                model.selectControl("key2")
+                try render(
+                    MainView(model: model),
+                    width: width,
+                    height: height,
+                    appearance: appearance,
+                    to: output.appendingPathComponent("main-\(appearanceName)-\(sizeName).png")
+                )
+            }
+        }
 
         try setAppearance("dark")
         model.selectControl("button7")
-        try render(MainView(model: model), width: 960, height: 680, appearance: .darkAqua, to: output.appendingPathComponent("minimum-dark-button-action.png"))
+        try render(MainView(model: model), width: 960, height: 680, appearance: .darkAqua, to: output.appendingPathComponent("small-dark-button-action.png"))
+
+        var shellProfile = profile
+        shellProfile.setControl(ControlProfile(
+            id: "key4",
+            title: "Command",
+            action: .shellCommand,
+            shellCommand: "open -a \"Herdr\"",
+            shellTimeoutSeconds: 300
+        ), pageID: "page1")
+        let shellModel = AppModel(previewProfile: shellProfile)
+        shellModel.setPreviewRadarFrame(reviewRadarFrame())
+        shellModel.selectControl("key4")
+        try render(
+            MainView(model: shellModel, initialShellSettingsExpanded: true),
+            width: 960,
+            height: 680,
+            appearance: .darkAqua,
+            to: output.appendingPathComponent("small-dark-shell-advanced.png")
+        )
 
         var pageTwoProfile = profile
         pageTwoProfile.activePageID = "page2"
@@ -44,13 +75,15 @@ struct RenderUIReview {
         pageTwoProfile.setControl(ControlProfile(id: "key2"), pageID: "page2")
         let pageTwoModel = AppModel(previewProfile: pageTwoProfile)
         pageTwoModel.selectControl("key1")
-        try render(MainView(model: pageTwoModel), width: 960, height: 680, appearance: .darkAqua, to: output.appendingPathComponent("minimum-dark-empty-page.png"))
+        try setAppearance("light")
+        try render(MainView(model: pageTwoModel), width: 960, height: 680, appearance: .aqua, to: output.appendingPathComponent("small-light-empty-page.png"))
 
+        try setAppearance("dark")
         try render(ActivityView(model: model), width: 660, height: 580, appearance: .darkAqua, to: output.appendingPathComponent("activity-dark-empty.png"))
         try setAppearance("light")
         try render(ActivityView(model: model), width: 560, height: 500, appearance: .aqua, to: output.appendingPathComponent("activity-light-minimum.png"))
 
-        print("Rendered six native SwiftUI review states in \(output.path)")
+        print("Rendered eleven native SwiftUI review states across three window sizes and both appearances in \(output.path)")
     }
 
     @MainActor
