@@ -4,6 +4,83 @@ import CoreFoundation
 import Foundation
 @preconcurrency import IOKit.hid
 
+private enum HIDOutputFailure: Error {
+    case cancelled
+    case invalidReport
+    case io(IOReturn)
+}
+
+private final class HIDDeviceReference: @unchecked Sendable {
+    let device: IOHIDDevice
+
+    init(_ device: IOHIDDevice) {
+        self.device = device
+    }
+}
+
+/// Serializes all reports away from the main run loop. Session generations let
+/// unplug/reconnect invalidate queued work without changing the wire protocol.
+private final class HIDOutputQueue: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "local.shortdock.hid-output", qos: .userInitiated)
+    private let lock = NSLock()
+    private var currentGeneration: UInt64 = 0
+
+    func beginSession() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        currentGeneration &+= 1
+        return currentGeneration
+    }
+
+    func endSession(_ generation: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if currentGeneration == generation { currentGeneration &+= 1 }
+    }
+
+    func submit(
+        _ reports: [[UInt8]],
+        to device: IOHIDDevice,
+        generation: UInt64,
+        completion: @escaping (Result<Void, HIDOutputFailure>) -> Void
+    ) {
+        let target = HIDDeviceReference(device)
+        queue.async {
+            for report in reports {
+                guard self.isCurrent(generation) else {
+                    completion(.failure(.cancelled))
+                    return
+                }
+                guard report.count == 1024 else {
+                    completion(.failure(.invalidReport))
+                    return
+                }
+
+                let result = report.withUnsafeBufferPointer { buffer in
+                    IOHIDDeviceSetReport(
+                        target.device,
+                        kIOHIDReportTypeOutput,
+                        0,
+                        buffer.baseAddress!,
+                        buffer.count
+                    )
+                }
+                guard result == kIOReturnSuccess else {
+                    completion(.failure(.io(result)))
+                    return
+                }
+            }
+            completion(.success(()))
+        }
+    }
+
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentGeneration == generation
+    }
+}
+
 @MainActor
 final class DeviceController: ObservableObject {
     @Published private(set) var isConnected = false
@@ -16,12 +93,15 @@ final class DeviceController: ObservableObject {
     var onConnected: (() -> Void)?
 
     private var manager: IOHIDManager?
+    private var managerIsOpen = false
+    private var managerRetryTimer: Timer?
+    private var nextManagerRetryDelay: TimeInterval = 0.5
     private var activeDevice: IOHIDDevice?
+    private var activeOutputGeneration: UInt64?
     private var inputBuffer: UnsafeMutablePointer<UInt8>?
     private var heartbeatTimer: Timer?
-    private var cachedImages: [Int: Data] = [:]
+    private let outputQueue = HIDOutputQueue()
     private var desiredBrightness = 50
-    private var started = false
 
     private let vendorID = 0x6603
     private let productID = 0x1003
@@ -30,8 +110,10 @@ final class DeviceController: ObservableObject {
     private let inputLength = 512
 
     func start() {
-        guard !started else { return }
-        started = true
+        if manager != nil {
+            openManagerIfNeeded()
+            return
+        }
 
         let hidManager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         let matching: [String: Any] = [
@@ -48,27 +130,21 @@ final class DeviceController: ObservableObject {
         IOHIDManagerScheduleWithRunLoop(hidManager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
 
         manager = hidManager
-        let result = IOHIDManagerOpen(hidManager, IOOptionBits(kIOHIDOptionsTypeNone))
-        guard result == kIOReturnSuccess else {
-            status = "HID access failed (\(Self.hex(result)))"
-            return
-        }
-
-        if let devices = IOHIDManagerCopyDevices(hidManager) as? Set<IOHIDDevice> {
-            devices.forEach { attach($0) }
-        }
+        openManagerIfNeeded()
     }
 
     func setBrightness(_ value: Int) {
         desiredBrightness = min(100, max(0, value))
         guard let activeDevice else { return }
-        _ = sendCommand("LIG", fields: [10: UInt8(desiredBrightness)], on: activeDevice)
+        sendCommand("LIG", fields: [10: UInt8(desiredBrightness)], on: activeDevice)
     }
 
+    /// Returns true when the encoded image was accepted into the ordered HID
+    /// queue. The asynchronous status reports whether the OS accepted the write.
     @discardableResult
-    func uploadArtwork(_ bitmap: NSBitmapImageRep, to key: Int) -> Bool {
+    func uploadArtwork(_ bitmap: NSBitmapImageRep, to key: Int, completion: (@MainActor (Bool) -> Void)? = nil) -> Bool {
         guard (1...6).contains(key) else { return false }
-        guard let activeDevice else {
+        guard let activeDevice, let generation = activeOutputGeneration else {
             status = "Connect the device before uploading an icon"
             return false
         }
@@ -77,33 +153,30 @@ final class DeviceController: ObservableObject {
             return false
         }
 
-        guard transferJPEG(data, to: key, on: activeDevice) else { return false }
-        cachedImages[key] = data
-        status = "Icon sent to key \(key)"
-        return true
-    }
-
-    private func transferJPEG(_ data: Data, to key: Int, on device: IOHIDDevice) -> Bool {
-        guard (1...6).contains(key), data.count <= 65_535 else { return false }
-
-        var start = Self.commandFrame("BAT")
-        start[10] = UInt8((data.count >> 8) & 0xFF)
-        start[11] = UInt8(data.count & 0xFF)
-        start[12] = UInt8(key)
-        guard send(start, to: device) else { return false }
-
-        var offset = 0
-        while offset < data.count {
-            let count = min(reportLength, data.count - offset)
-            var chunk = [UInt8](repeating: 0, count: reportLength)
-            for (index, byte) in data[offset..<(offset + count)].enumerated() {
-                chunk[index] = byte
+        status = "Sending icon to key \(key)…"
+        outputQueue.submit(Self.jpegReports(data, to: key), to: activeDevice, generation: generation) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.activeOutputGeneration == generation else {
+                    completion?(false)
+                    return
+                }
+                switch result {
+                case .success:
+                    self.status = "Icon sent to key \(key)"
+                    completion?(true)
+                case .failure(.cancelled):
+                    completion?(false)
+                case .failure(.invalidReport):
+                    self.status = "Invalid HID report for key \(key)"
+                    completion?(false)
+                case .failure(.io(let code)):
+                    self.status = "Device write failed · \(Self.hex(code))"
+                    completion?(false)
+                }
             }
-            guard send(chunk, to: device) else { return false }
-            offset += count
         }
-
-        return send(Self.commandFrame("STP"), to: device)
+        return true
     }
 
     private func makeDeviceJPEG(from bitmap: NSBitmapImageRep) -> Data? {
@@ -119,8 +192,8 @@ final class DeviceController: ObservableObject {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
 
-        // The protocol renderer supplies its family-specific quarter-turn. This
-        // adapter adds the N3's observed 180-degree correction before JPEG encoding.
+        // Keep the N3-specific correction in the adapter, after family rendering
+        // and before JPEG encoding. The preview and source asset remain untouched.
         context.translateBy(x: CGFloat(side), y: CGFloat(side))
         context.rotate(by: .pi)
         context.draw(source, in: CGRect(x: 0, y: 0, width: side, height: side))
@@ -139,6 +212,7 @@ final class DeviceController: ObservableObject {
         let product = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? "Stream Dock"
         let serial = IOHIDDeviceGetProperty(device, kIOHIDSerialNumberKey as CFString) as? String ?? ""
         activeDevice = device
+        activeOutputGeneration = outputQueue.beginSession()
 
         inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: inputLength)
         inputBuffer?.initialize(repeating: 0, count: inputLength)
@@ -151,26 +225,26 @@ final class DeviceController: ObservableObject {
         deviceDescription = serial.isEmpty ? product : "\(product) · \(serial)"
         status = "Connected · \(product)"
 
-        // These commands are ephemeral display/runtime controls. They do not write firmware.
-        _ = sendCommand("MOD", fields: [10: 0x33], on: device)
-        _ = sendCommand("DIS", on: device)
-        _ = sendCommand("LIG", fields: [10: UInt8(desiredBrightness)], on: device)
-        _ = sendCommand("CONNECT", on: device)
-        for (key, image) in cachedImages.sorted(by: { $0.key < $1.key }) {
-            _ = transferJPEG(image, to: key, on: device)
-        }
-        onConnected?()
+        // Keep connection setup ordered before the profile image sync.
+        sendCommand("MOD", fields: [10: 0x33], on: device)
+        sendCommand("DIS", on: device)
+        sendCommand("LIG", fields: [10: UInt8(desiredBrightness)], on: device)
+        sendCommand("CONNECT", on: device)
 
         heartbeatTimer?.invalidate()
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.sendHeartbeat() }
         }
         if let heartbeatTimer { RunLoop.main.add(heartbeatTimer, forMode: .common) }
+
+        onConnected?()
     }
 
     fileprivate func detach() {
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
+        if let generation = activeOutputGeneration { outputQueue.endSession(generation) }
+        activeOutputGeneration = nil
         if let activeDevice {
             IOHIDDeviceUnscheduleFromRunLoop(activeDevice, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         }
@@ -182,40 +256,8 @@ final class DeviceController: ObservableObject {
     }
 
     fileprivate func received(_ bytes: [UInt8]) {
-        guard bytes.count >= 11, bytes.starts(with: [0x41, 0x43, 0x4B]) else { return }
-        let code = bytes[9]
-        let state = bytes[10] != 0
-
-        if (1...6).contains(code) {
-            dispatch("key\(code)", isDown: state, label: "Key \(code) \(state ? "pressed" : "released")")
-            return
-        }
-
-        // These non-LCD buttons report a single event when released on this family.
-        let auxiliary: [UInt8: String] = [0x25: "button7", 0x30: "button8", 0x31: "button9"]
-        if let control = auxiliary[code] {
-            dispatch(control, isDown: true, label: "Button \(control.dropFirst(6)) pressed")
-            return
-        }
-
-        let encoderPresses: [UInt8: String] = [0x33: "knob1Press", 0x35: "knob2Press", 0x34: "knob3Press"]
-        if let control = encoderPresses[code] {
-            let knob = control.dropFirst(4).dropLast(5)
-            dispatch(control, isDown: state, label: "Knob \(knob) \(state ? "pressed" : "released")")
-            return
-        }
-
-        let rotations: [UInt8: (String, String)] = [
-            0x90: ("knob1CCW", "Knob 1 counterclockwise"),
-            0x91: ("knob1CW", "Knob 1 clockwise"),
-            0x50: ("knob2CCW", "Knob 2 counterclockwise"),
-            0x51: ("knob2CW", "Knob 2 clockwise"),
-            0x60: ("knob3CCW", "Knob 3 counterclockwise"),
-            0x61: ("knob3CW", "Knob 3 clockwise"),
-        ]
-        if let (control, label) = rotations[code] {
-            dispatch(control, isDown: true, label: label)
-        }
+        guard let event = HIDInputParser.parse(bytes) else { return }
+        dispatch(event.controlID, isDown: event.isDown, label: event.label)
     }
 
     private func dispatch(_ id: String, isDown: Bool, label: String) {
@@ -225,27 +267,85 @@ final class DeviceController: ObservableObject {
         onControlEvent?(id, isDown)
     }
 
-    private func sendCommand(_ name: String, fields: [Int: UInt8] = [:], on device: IOHIDDevice) -> Bool {
+    private func openManagerIfNeeded() {
+        guard let manager, !managerIsOpen else { return }
+        let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        guard result == kIOReturnSuccess else {
+            status = "HID access failed · retrying (\(Self.hex(result)))"
+            scheduleManagerRetry()
+            return
+        }
+
+        managerIsOpen = true
+        managerRetryTimer?.invalidate()
+        managerRetryTimer = nil
+        nextManagerRetryDelay = 0.5
+        status = "Looking for the Stream Dock…"
+        if let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> {
+            devices.forEach { attach($0) }
+        }
+    }
+
+    private func scheduleManagerRetry() {
+        guard managerRetryTimer == nil else { return }
+        let delay = nextManagerRetryDelay
+        nextManagerRetryDelay = min(30, nextManagerRetryDelay * 2)
+        managerRetryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.managerRetryTimer = nil
+                self.openManagerIfNeeded()
+            }
+        }
+    }
+
+    private func sendCommand(_ name: String, fields: [Int: UInt8] = [:], on device: IOHIDDevice) {
         var report = Self.commandFrame(name)
         for (index, value) in fields where report.indices.contains(index) { report[index] = value }
-        return send(report, to: device)
+        sendReports([report], on: device)
+    }
+
+    private func sendReports(
+        _ reports: [[UInt8]],
+        on device: IOHIDDevice,
+        completion: (@MainActor (Result<Void, HIDOutputFailure>) -> Void)? = nil
+    ) {
+        guard let generation = activeOutputGeneration else { return }
+        outputQueue.submit(reports, to: device, generation: generation) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeOutputGeneration == generation else { return }
+                if case .failure(.io(let code)) = result {
+                    self.status = "Device write failed · \(Self.hex(code))"
+                }
+                completion?(result)
+            }
+        }
     }
 
     private func sendHeartbeat() {
         guard let activeDevice else { return }
-        _ = sendCommand("CONNECT", on: activeDevice)
+        sendCommand("CONNECT", on: activeDevice)
     }
 
-    private func send(_ report: [UInt8], to device: IOHIDDevice) -> Bool {
-        guard report.count == reportLength else { return false }
-        let result = report.withUnsafeBufferPointer { buffer in
-            IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0, buffer.baseAddress!, buffer.count)
+    private static func jpegReports(_ data: Data, to key: Int) -> [[UInt8]] {
+        var start = commandFrame("BAT")
+        start[10] = UInt8((data.count >> 8) & 0xFF)
+        start[11] = UInt8(data.count & 0xFF)
+        start[12] = UInt8(key)
+
+        var reports = [start]
+        var offset = 0
+        while offset < data.count {
+            let count = min(1024, data.count - offset)
+            var chunk = [UInt8](repeating: 0, count: 1024)
+            for (index, byte) in data[offset..<(offset + count)].enumerated() {
+                chunk[index] = byte
+            }
+            reports.append(chunk)
+            offset += count
         }
-        if result != kIOReturnSuccess {
-            status = "Device write failed · \(Self.hex(result))"
-            return false
-        }
-        return true
+        reports.append(commandFrame("STP"))
+        return reports
     }
 
     private static func commandFrame(_ command: String) -> [UInt8] {
@@ -264,11 +364,12 @@ final class DeviceController: ObservableObject {
     }
 
     deinit {
+        managerRetryTimer?.invalidate()
         heartbeatTimer?.invalidate()
         inputBuffer?.deallocate()
         if let manager {
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
-            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+            if managerIsOpen { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
         }
     }
 }

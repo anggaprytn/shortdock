@@ -8,6 +8,7 @@ final class AppModel: ObservableObject {
     @Published var profileNames: [String]
     @Published var selectedControlID = "key1"
     @Published var activity = "Profiles are saved locally as you edit."
+    @Published var shellCommandRunning = false
 
     let device = DeviceController()
     private let profiles = ProfileStore()
@@ -26,6 +27,7 @@ final class AppModel: ObservableObject {
         }
 
         runner.onStatus = { [weak self] text in self?.activity = text }
+        runner.onShellRunningChanged = { [weak self] running in self?.shellCommandRunning = running }
         device.onControlEvent = { [weak self] id, isDown in
             guard isDown, let self else { return }
             self.runner.run(self.profile.control(id))
@@ -37,6 +39,10 @@ final class AppModel: ObservableObject {
 
     func control(_ id: String) -> ControlProfile {
         profile.control(id)
+    }
+
+    func cancelShellCommand() {
+        runner.cancelShellCommand()
     }
 
     func updateControl(_ id: String, _ update: (inout ControlProfile) -> Void) {
@@ -83,7 +89,7 @@ final class AppModel: ObservableObject {
             let filename = try profiles.copyIcon(from: url, profileName: profile.name, controlID: controlID)
             updateControl(controlID) { $0.iconFilename = filename }
             uploadArt(for: key)
-            activity = device.isConnected ? "Icon saved and sent to key \(key)" : "Icon saved locally; it will send when the device reconnects"
+            activity = device.isConnected ? "Icon saved; sending to key \(key)" : "Icon saved locally; it will send when the device reconnects"
         } catch {
             activity = "Could not import image: \(error.localizedDescription)"
         }
@@ -109,17 +115,34 @@ final class AppModel: ObservableObject {
 
     func syncConfiguredImages() {
         guard device.isConnected else { return }
-        var sent = 0
+        var images: [(key: Int, bitmap: NSBitmapImageRep)] = []
         for key in 1...6 {
             let id = "key\(key)"
             let control = profile.control(id)
             guard control.iconFilename != nil || !control.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            if let bitmap = KeyArtRenderer.makeBitmap(title: control.title.isEmpty ? "Key \(key)" : control.title, iconURL: iconURL(for: id)),
-               device.uploadArtwork(bitmap, to: key) {
-                sent += 1
+            if let bitmap = KeyArtRenderer.makeBitmap(title: control.title.isEmpty ? "Key \(key)" : control.title, iconURL: iconURL(for: id)) {
+                images.append((key, bitmap))
             }
         }
-        if sent > 0 { activity = "Synced \(sent) configured key image\(sent == 1 ? "" : "s")" }
+        guard !images.isEmpty else { return }
+
+        let imageCount = images.count
+        var completed = 0
+        var failed = 0
+        let finishImage: (Bool) -> Void = { [weak self] succeeded in
+            guard let self else { return }
+            completed += 1
+            if !succeeded { failed += 1 }
+            guard completed == imageCount else { return }
+            let sent = imageCount - failed
+            self.activity = failed == 0
+                ? "Synced \(sent) configured key image\(sent == 1 ? "" : "s")"
+                : "Sent \(sent) of \(imageCount) configured key images"
+        }
+        for image in images {
+            if !device.uploadArtwork(image.bitmap, to: image.key, completion: finishImage) { finishImage(false) }
+        }
+        if completed < imageCount { activity = "Sending \(imageCount) configured key image\(imageCount == 1 ? "" : "s")…" }
     }
 
     func openAccessibilitySettings() {
@@ -135,9 +158,10 @@ final class AppModel: ObservableObject {
             activity = "Could not render a 64 × 64 JPEG for key \(key)"
             return
         }
-        if device.uploadArtwork(bitmap, to: key) {
-            activity = "Uploaded key art to key \(key)"
+        let queued = device.uploadArtwork(bitmap, to: key) { [weak self] succeeded in
+            self?.activity = succeeded ? "Sent key art to key \(key)" : "Could not send key art to key \(key)"
         }
+        if queued { activity = "Sending key art to key \(key)…" }
     }
 
     private func persist() {

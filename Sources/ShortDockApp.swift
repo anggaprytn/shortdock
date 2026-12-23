@@ -108,6 +108,15 @@ struct MainView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background(Color.white.opacity(0.06), in: Capsule())
+            if model.shellCommandRunning {
+                Button {
+                    model.cancelShellCommand()
+                } label: {
+                    Label("Stop command", systemImage: "stop.fill")
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+            }
         }
     }
 
@@ -336,6 +345,24 @@ struct MainView: View {
                 Text("Runs in /bin/zsh as your macOS user while ShortDock is running.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text("Stop after")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Picker("Shell command timeout", selection: Binding(
+                        get: { selected.shellTimeoutSeconds ?? 60 },
+                        set: { timeout in model.updateControl(model.selectedControlID) { $0.shellTimeoutSeconds = timeout } }
+                    )) {
+                        Text("15 seconds").tag(15)
+                        Text("30 seconds").tag(30)
+                        Text("1 minute").tag(60)
+                        Text("2 minutes").tag(120)
+                        Text("5 minutes").tag(300)
+                    }
+                    .labelsHidden()
+                    .frame(width: 150)
+                    Spacer()
+                }
             }
             .padding(.top, 5)
         }

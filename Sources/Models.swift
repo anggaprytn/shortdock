@@ -25,6 +25,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
     var shortcut: String = "⌘K"
     var appPath: String = ""
     var shellCommand: String = ""
+    var shellTimeoutSeconds: Int? = nil
     var iconFilename: String? = nil
 }
 

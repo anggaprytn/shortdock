@@ -34,8 +34,22 @@ enum ShortcutParser {
     }
 }
 
+@MainActor
 final class MacroRunner {
     var onStatus: ((String) -> Void)?
+    var onShellRunningChanged: ((Bool) -> Void)?
+
+    private let shellCommands = ShellCommandRunner()
+    private var activeShellCommandID: UUID?
+
+    deinit {
+        shellCommands.cancelCurrent()
+    }
+
+    func cancelShellCommand() {
+        guard shellCommands.cancelCurrent() else { return }
+        onStatus?("Stopping shell command…")
+    }
 
     func run(_ control: ControlProfile) {
         switch control.action {
@@ -75,21 +89,28 @@ final class MacroRunner {
         case .shellCommand:
             let command = control.shellCommand.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !command.isEmpty else { return }
-            onStatus?("Running command…")
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-                process.arguments = ["-lc", command]
-                do {
-                    try process.run()
-                    process.waitUntilExit()
-                    DispatchQueue.main.async {
-                        self?.onStatus?(process.terminationStatus == 0 ? "Command finished" : "Command exited with status \(process.terminationStatus)")
+            let timeout = TimeInterval(control.shellTimeoutSeconds ?? 60)
+            let runID = UUID()
+            guard shellCommands.start(command: command, timeout: timeout, completion: { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeShellCommandID == runID else { return }
+                    self.activeShellCommandID = nil
+                    self.onShellRunningChanged?(false)
+                    switch result {
+                    case .exited(0): self.onStatus?("Command finished")
+                    case .exited(let code): self.onStatus?("Command exited with status \(code)")
+                    case .timedOut: self.onStatus?("Command stopped after its time limit")
+                    case .cancelled: self.onStatus?("Command cancelled")
+                    case .launchFailed(let code): self.onStatus?("Could not start command · error \(code)")
                     }
-                } catch {
-                    DispatchQueue.main.async { self?.onStatus?("Could not start command: \(error.localizedDescription)") }
                 }
+            }) else {
+                onStatus?("A shell command is already running")
+                return
             }
+            activeShellCommandID = runID
+            onShellRunningChanged?(true)
+            onStatus?("Running command · stops after \(Int(timeout)) seconds")
         }
     }
 }
