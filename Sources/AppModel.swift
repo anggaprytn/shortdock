@@ -33,22 +33,27 @@ final class AppModel: ObservableObject {
     private var radarBenchmarkSlot: LCDArtworkSlot?
     private var radarBenchmarkShouldRestoreArtwork = true
 
-    init() {
-        let initialNames = profiles.names()
-        let preferredName = UserDefaults.standard.string(forKey: selectedProfileDefaultsKey)
-        if let preferredName, let preferred = profiles.load(named: preferredName) {
-            profile = preferred
-            profileNames = initialNames
-        } else if let initialName = initialNames.first, let initial = profiles.load(named: initialName) {
-            profile = initial
-            profileNames = initialNames
+    init(previewProfile: PadProfile? = nil) {
+        if let previewProfile {
+            profile = previewProfile
+            profileNames = [previewProfile.name]
         } else {
-            let starter = PadProfile.starter()
-            try? profiles.save(starter)
-            profile = starter
-            profileNames = profiles.names()
+            let initialNames = profiles.names()
+            let preferredName = UserDefaults.standard.string(forKey: selectedProfileDefaultsKey)
+            if let preferredName, let preferred = profiles.load(named: preferredName) {
+                profile = preferred
+                profileNames = initialNames
+            } else if let initialName = initialNames.first, let initial = profiles.load(named: initialName) {
+                profile = initial
+                profileNames = initialNames
+            } else {
+                let starter = PadProfile.starter()
+                try? profiles.save(starter)
+                profile = starter
+                profileNames = profiles.names()
+            }
+            UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         }
-        UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
 
         runner.onStatus = { [weak self] text in self?.activity = text }
         runner.onShellRunningChanged = { [weak self] running in self?.shellCommandRunning = running }
@@ -99,10 +104,28 @@ final class AppModel: ObservableObject {
                 self.refreshRadarPresentation()
             }
         }
-        ensureAgentRadarMonitoringIfConfigured()
-        device.start()
-        device.setBrightness(profile.brightness)
+        if previewProfile == nil {
+            ensureAgentRadarMonitoringIfConfigured()
+            device.start()
+            device.setBrightness(profile.brightness)
+        }
     }
+
+#if SHORTDOCK_UI_REVIEW
+    func setPreviewRadarFrame(_ frame: AgentRadarFrame) {
+        currentRadarFrame = frame
+        agentRadarConnected = true
+        agentRadarSessionCount = frame.slots.compactMap { $0 }.count
+        agentRadarHasActivity = !frame.isEmpty
+        agentRadarHasCompletedResults = frame.slots.contains { $0?.state == .completed }
+        agentRadarHasFailures = frame.slots.contains { $0?.state == .failed }
+        if let bitmap = AgentRadarRenderer.makeBitmap(frame: frame) {
+            let image = NSImage(size: NSSize(width: 64, height: 64))
+            image.addRepresentation(bitmap)
+            agentRadarPreview = image
+        }
+    }
+#endif
 
     func control(_ id: String, pageID: String? = nil) -> ControlProfile {
         profile.control(id, pageID: pageID)

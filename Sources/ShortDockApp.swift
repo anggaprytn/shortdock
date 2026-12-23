@@ -2,6 +2,39 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum InterfaceAppearance: String, CaseIterable, Identifiable {
+    case dark
+    case light
+    case system
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .dark: return "Dark"
+        case .light: return "Light"
+        case .system: return "System"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .dark: return "moon.fill"
+        case .light: return "sun.max.fill"
+        case .system: return "circle.lefthalf.filled"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .dark: return .dark
+        case .light: return .light
+        case .system: return nil
+        }
+    }
+}
+
+#if !SHORTDOCK_UI_REVIEW
 @main
 struct ShortDockApp: App {
     @NSApplicationDelegateAdaptor(ShortDockAppDelegate.self) private var appDelegate
@@ -12,7 +45,13 @@ struct ShortDockApp: App {
             MainView(model: model)
                 .frame(minWidth: 960, minHeight: 680)
         }
-        .defaultSize(width: 1060, height: 760)
+        .defaultSize(width: 1160, height: 800)
+
+        Window("Activity", id: "activity") {
+            ActivityView(model: model)
+                .frame(minWidth: 560, minHeight: 500)
+        }
+        .defaultSize(width: 660, height: 580)
 
         MenuBarExtra("ShortDock", systemImage: "square.grid.3x2.fill") {
             MenuBarStatusView(device: model.device)
@@ -24,17 +63,26 @@ struct ShortDockApp: App {
 final class ShortDockAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
+#endif
 
 @MainActor
 struct MainView: View {
     @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+    @AppStorage("ShortDock.appearance") private var appearanceValue = InterfaceAppearance.dark.rawValue
+
     @State private var showingIconImporter = false
     @State private var showingNewProfile = false
     @State private var newProfileName = "Profile"
     @State private var pendingArtworkSlot: LCDArtworkSlot?
 
+    private var appearance: InterfaceAppearance {
+        InterfaceAppearance(rawValue: appearanceValue) ?? .dark
+    }
+
     private var selected: ControlProfile { model.control(model.selectedControlID) }
     private var selectedIsLCD: Bool { PadPage.isLCDKey(model.selectedControlID) }
+
     private var availableActionKinds: [ActionKind] {
         ActionKind.allCases.filter { kind in
             if kind == .pageNavigation { return model.selectedControlID.hasPrefix("button") }
@@ -42,33 +90,75 @@ struct MainView: View {
             return true
         }
     }
+
     private var previewTitle: String {
         let title = selected.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !title.isEmpty { return String(title.prefix(6)) }
+        if !title.isEmpty { return title }
         return selected.action == .none ? "Add action" : selected.action.title
     }
+
+    private var configuredIconImage: NSImage? {
+        guard selectedIsLCD, let iconURL = model.iconURL(for: model.selectedControlID) else { return nil }
+        return NSImage(contentsOf: iconURL)
+    }
+
     private var selectedPageNavigationDescription: String {
         guard let pageID = model.profile.pageID(for: model.selectedControlID, action: selected.action),
               let index = model.profile.visiblePages.firstIndex(where: { $0.id == pageID }) else {
-            return "This physical button is not mapped to a page."
+            return "This button keeps its configured action."
         }
         let page = model.profile.visiblePages[index]
-        return "B\(Int(model.selectedControlID.dropFirst(6)) ?? 7) activates \(page.name.isEmpty ? "Page \(index + 1)" : page.name)."
+        let pageName = page.name.isEmpty ? "Page \(index + 1)" : page.name
+        return "B\(Int(model.selectedControlID.dropFirst(6)) ?? 7) activates \(pageName)."
     }
 
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 0) {
             topBar
+            Divider().padding(.top, 15)
 
-            HStack(alignment: .top, spacing: 18) {
-                devicePanel
-                    .frame(width: 430)
-                editorPanel
-                    .frame(maxWidth: .infinity, minHeight: 565)
+            GeometryReader { geometry in
+                let usableWidth = max(0, geometry.size.width - 18)
+                HStack(alignment: .top, spacing: 18) {
+                    ScrollView {
+                        devicePanel
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                    .scrollIndicators(.automatic)
+                    .frame(width: usableWidth * 0.6, height: geometry.size.height)
+
+                    ScrollView {
+                        editorPanel
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                    .scrollIndicators(.automatic)
+                    .frame(width: usableWidth * 0.4, height: geometry.size.height)
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color(nsColor: .separatorColor).opacity(0.65))
+                            .frame(width: 1)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.top, 15)
             }
+
+            Divider().padding(.top, 12)
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(model.device.isConnected ? Color.green : Color.secondary.opacity(0.8))
+                    .frame(width: 7, height: 7)
+                Text(model.activity)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.top, 10)
         }
         .padding(20)
         .background(Color(nsColor: .windowBackgroundColor))
+        .preferredColorScheme(appearance.colorScheme)
         .fileImporter(isPresented: $showingIconImporter, allowedContentTypes: [.image], allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
@@ -88,243 +178,288 @@ struct MainView: View {
         } message: {
             Text("Profiles are stored in Application Support/ShortDock.")
         }
-        .preferredColorScheme(.dark)
     }
 
     private var topBar: some View {
-        HStack(alignment: .center, spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(LinearGradient(colors: [Color.cyan.opacity(0.9), Color.blue.opacity(0.8)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 42, height: 42)
-                Image(systemName: "square.grid.3x2.fill")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(.white)
-            }
+        HStack(spacing: 12) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 36, height: 36)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .accessibilityHidden(true)
+
             Text("ShortDock")
-                .font(.system(size: 22, weight: .bold, design: .rounded))
-            Spacer()
+                .font(.title3.weight(.semibold))
+                .tracking(-0.35)
+
+            Spacer(minLength: 10)
             profileChooser
             DeviceConnectionBadge(device: model.device)
+
+            Button {
+                openWindow(id: "activity")
+            } label: {
+                Label("Activity", systemImage: "waveform.path")
+            }
+            .help("Open device events and Agent Radar diagnostics")
+
+            AppearanceMenu(selection: $appearanceValue)
+
+            DeviceConnectionButton(device: model.device, title: "Sync page") {
+                model.syncConfiguredImages()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.cyan)
+
             if model.shellCommandRunning {
-                Button {
+                Button(role: .destructive) {
                     model.cancelShellCommand()
                 } label: {
                     Label("Stop command", systemImage: "stop.fill")
                 }
-                .buttonStyle(.bordered)
-                .tint(.red)
             }
         }
     }
 
     private var devicePanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(alignment: .firstTextBaseline) {
                 Text("Mirabox N3")
-                    .font(.system(size: 17, weight: .semibold, design: .rounded))
-                Spacer(minLength: 8)
-                HStack(spacing: 4) {
-                    ForEach(0..<model.profile.visiblePages.count, id: \.self) { index in
-                        let page = model.profile.visiblePages[index]
-                        if page.id == model.profile.activePageID {
-                            TextField("Page \(index + 1)", text: Binding(
-                                get: { model.profile.pages[index].name },
-                                set: { model.renamePage(page.id, to: $0) }
-                            ))
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .multilineTextAlignment(.center)
-                            .lineLimit(1)
-                            .padding(.horizontal, 6)
-                            .frame(maxWidth: .infinity, minHeight: 28)
-                            .background(Color.cyan.opacity(0.16), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .stroke(Color.cyan.opacity(0.65), lineWidth: 1)
+                    .font(.title2.weight(.semibold))
+                    .tracking(-0.4)
+                Spacer()
+                Text("\(model.profile.visiblePages.count) pages · 6 keys each")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            pageTabs
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Spacer(minLength: 0)
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(132), spacing: 12), count: 3), spacing: 12) {
+                        ForEach(1...6, id: \.self) { key in
+                            let id = "key\(key)"
+                            let control = model.control(id)
+                            ControlTile(
+                                index: key,
+                                title: control.title,
+                                iconURL: model.iconURL(for: id),
+                                actionKind: control.action,
+                                isSelected: model.selectedControlID == id,
+                                agentRadarImage: model.agentRadarPreview,
+                                showsAgentRadar: control.agentRadarEnabled && model.agentRadarHasActivity
+                            ) {
+                                model.selectControl(id)
                             }
-                            .accessibilityLabel("Page \(index + 1) name, active")
-                        } else {
-                            Button {
-                                model.setActivePage(page.id)
-                            } label: {
-                                Text(page.name.isEmpty ? "Page \(index + 1)" : page.name)
-                                    .font(.system(size: 11, weight: .medium, design: .rounded))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 6)
-                                    .frame(maxWidth: .infinity, minHeight: 28)
-                                    .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Activate Page \(index + 1): \(page.name)")
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                Divider()
+
+                HStack(spacing: 8) {
+                    ForEach(7...9, id: \.self) { button in
+                        let id = "button\(button)"
+                        let control = model.control(id)
+                        PhysicalButtonTile(
+                            title: "B\(button)",
+                            summary: actionSummary(for: id, control: control),
+                            isSelected: model.selectedControlID == id
+                        ) {
+                            model.selectControl(id)
                         }
                     }
                 }
-                .frame(width: 222)
-            }
 
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
-                ForEach(1...6, id: \.self) { key in
-                    let id = "key\(key)"
-                    let control = model.control(id)
-                    ControlTile(
-                        index: "\(key)",
-                        title: control.title,
-                        iconURL: model.iconURL(for: id),
-                        actionKind: control.action,
-                        isSelected: model.selectedControlID == id,
-                        agentRadarImage: model.agentRadarPreview,
-                        showsAgentRadar: control.agentRadarEnabled && model.agentRadarHasActivity
-                    ) { model.selectControl(id) }
-                }
-            }
+                Divider()
 
-            HStack(spacing: 8) {
-                ForEach(7...9, id: \.self) { button in
-                    let id = "button\(button)"
-                    SmallControlButton(title: "B\(button)", selected: model.selectedControlID == id) {
-                        model.selectControl(id)
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(1...3, id: \.self) { knob in
+                        KnobPicker(knob: knob, selectedID: model.selectedControlID) {
+                            model.selectControl($0)
+                        }
                     }
                 }
             }
-
-            HStack(alignment: .top, spacing: 10) {
-                ForEach(1...3, id: \.self) { knob in
-                    KnobPicker(knob: knob, selectedID: model.selectedControlID) { model.selectControl($0) }
-                }
+            .padding(14)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    Label("Brightness", systemImage: "sun.max.fill")
-                        .font(.system(size: 13, weight: .medium))
+                    Label("Brightness", systemImage: "sun.max")
+                        .font(.callout.weight(.medium))
                     Spacer()
                     Text("\(model.profile.brightness)%")
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.cyan)
+                        .font(.callout.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
                 Slider(value: Binding(
                     get: { Double(model.profile.brightness) },
                     set: { model.setBrightness(Int($0.rounded())) }
                 ), in: 0...100, step: 1)
-                .tint(Color.cyan)
+                .tint(.cyan)
             }
-            .padding(.top, 2)
-
-            DeviceStatusMessage(device: model.device)
+            .padding(.horizontal, 2)
+            .padding(.top, 3)
         }
-        .padding(18)
-        .background(panelBackground)
+    }
+
+    private var pageTabs: some View {
+        HStack(spacing: 5) {
+            ForEach(0..<model.profile.visiblePages.count, id: \.self) { index in
+                let page = model.profile.visiblePages[index]
+                let isActive = page.id == model.profile.activePageID
+
+                Group {
+                    if isActive {
+                        TextField("Page \(index + 1)", text: Binding(
+                            get: { model.profile.visiblePages[index].name },
+                            set: { model.renamePage(page.id, to: $0) }
+                        ))
+                        .textFieldStyle(.plain)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
+                        .accessibilityLabel("Page \(index + 1) name, active")
+                    } else {
+                        Button {
+                            model.setActivePage(page.id)
+                        } label: {
+                            Text(page.name.isEmpty ? "Page \(index + 1)" : page.name)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Activate Page \(index + 1): \(page.name)")
+                    }
+                }
+                .font(.callout.weight(isActive ? .semibold : .medium))
+                .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.78))
+                .padding(.horizontal, 9)
+                .frame(maxWidth: .infinity, minHeight: 34)
+                .background {
+                    if isActive {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.12))
+                    }
+                }
+            }
+        }
+        .padding(3)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.7))
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
     private var editorPanel: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(controlName(model.selectedControlID))
-                .font(.system(size: 21, weight: .bold, design: .rounded))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(controlName(model.selectedControlID))
+                    .font(.title2.weight(.semibold))
+                    .tracking(-0.35)
+                if selectedIsLCD {
+                    Text("Page \(activePageNumber) · \(model.profile.activePage.name)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Global control")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Label")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
+            inspectorSection(title: "Label") {
                 TextField("For example: Build", text: Binding(
                     get: { selected.title },
                     set: { value in model.updateControl(model.selectedControlID) { $0.title = value } }
                 ))
                 .textFieldStyle(.roundedBorder)
+            }
 
-                HStack {
-                    Text("Action")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("Action", selection: Binding(
-                        get: { selected.action },
-                        set: { value in model.updateControl(model.selectedControlID) { $0.action = value } }
-                    )) {
-                        ForEach(availableActionKinds) { kind in Text(kind.title).tag(kind) }
-                    }
-                    .labelsHidden()
-                    .frame(maxWidth: 245)
+            inspectorSection(title: "Action") {
+                Picker("Action", selection: Binding(
+                    get: { selected.action },
+                    set: { value in model.updateControl(model.selectedControlID) { $0.action = value } }
+                )) {
+                    ForEach(availableActionKinds) { kind in Text(kind.title).tag(kind) }
                 }
+                .labelsHidden()
                 actionEditor
             }
 
             if selectedIsLCD {
-                iconEditor
+                configuredArtworkSection
                 agentRadarEditor
             }
-
-            DeviceEventSummary(device: model.device)
-
-            Spacer(minLength: 0)
-            HStack {
-                Text(model.activity)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Spacer(minLength: 8)
-                DeviceConnectionButton(device: model.device, title: "Sync current page") {
-                    model.syncConfiguredImages()
-                }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color.cyan.opacity(0.85))
-            }
         }
-        .padding(18)
-        .background(panelBackground)
+        .padding(.leading, 18)
+        .padding(.trailing, 4)
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func inspectorSection<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.headline)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
     private var actionEditor: some View {
         switch selected.action {
         case .none:
-            EmptyView()
+            Text("No action assigned.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
         case .shortcut:
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 8) {
                 TextField("⌘⇧4", text: Binding(
                     get: { selected.shortcut },
                     set: { value in model.updateControl(model.selectedControlID) { $0.shortcut = value } }
                 ))
                 .textFieldStyle(.roundedBorder)
-                Text("Use ⌘, ⇧, ⌥, and ⌃ with a letter, number, or F key.")
-                    .font(.system(size: 11))
+                Text("Use ⌘, ⇧, ⌥, or ⌃ with a letter, number, or F key.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                 Button("Open Accessibility settings") { model.openAccessibilitySettings() }
                     .buttonStyle(.link)
-                    .font(.system(size: 11))
             }
-            .padding(.top, 5)
         case .launchApp:
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(selected.appPath.isEmpty ? "No app selected" : URL(fileURLWithPath: selected.appPath).lastPathComponent)
-                        .font(.system(size: 12))
-                        .foregroundStyle(selected.appPath.isEmpty ? .secondary : .primary)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("Choose app…") { chooseApplication() }
-                        .buttonStyle(.bordered)
-                }
+            HStack(spacing: 10) {
+                Text(selected.appPath.isEmpty ? "No app selected" : URL(fileURLWithPath: selected.appPath).lastPathComponent)
+                    .font(.callout)
+                    .foregroundStyle(selected.appPath.isEmpty ? .secondary : .primary)
+                    .lineLimit(1)
+                Spacer(minLength: 5)
+                Button("Choose app…") { chooseApplication() }
             }
-            .padding(.top, 5)
         case .shellCommand:
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: 8) {
                 TextEditor(text: Binding(
                     get: { selected.shellCommand },
                     set: { value in model.updateControl(model.selectedControlID) { $0.shellCommand = value } }
                 ))
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(.callout, design: .monospaced))
                 .scrollContentBackground(.hidden)
-                .padding(5)
+                .padding(6)
                 .frame(minHeight: 92)
-                .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 Text("Runs in /bin/zsh as your macOS user while ShortDock is running.")
-                    .font(.system(size: 11))
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
                     Text("Stop after")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                     Picker("Shell command timeout", selection: Binding(
                         get: { selected.shellTimeoutSeconds ?? 60 },
@@ -336,140 +471,152 @@ struct MainView: View {
                         Text("2 minutes").tag(120)
                         Text("5 minutes").tag(300)
                     }
-                    .labelsHidden()
-                    .frame(width: 150)
-                    Spacer()
+                    .frame(width: 155)
                 }
             }
-            .padding(.top, 5)
         case .previousPage, .nextPage:
-            Text("Changes the active LCD page when this control is pressed.")
-                .font(.system(size: 11))
+            Text("Changes the active LCD page when this button is pressed.")
+                .font(.callout)
                 .foregroundStyle(.secondary)
-                .padding(.top, 5)
         case .pageNavigation:
             Text(selectedPageNavigationDescription)
-                .font(.system(size: 11))
+                .font(.callout)
                 .foregroundStyle(.secondary)
-                .padding(.top, 5)
         }
     }
 
-    private var iconEditor: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.black.opacity(0.25))
-                if selected.agentRadarEnabled, model.agentRadarHasActivity, let radarImage = model.agentRadarPreview {
-                    Image(nsImage: radarImage)
-                        .resizable()
-                        .interpolation(.none)
-                        .frame(width: 60, height: 60)
-                } else if let url = model.iconURL(for: model.selectedControlID), let image = NSImage(contentsOf: url) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(4)
-                } else {
-                    Text(previewTitle)
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                        .foregroundStyle(selected.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.secondary : Color.white)
-                        .padding(4)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.cyan.opacity(0.32), in: RoundedRectangle(cornerRadius: 7))
-                }
-            }
-            .frame(width: 60, height: 60)
-            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+    private var configuredArtworkSection: some View {
+        inspectorSection(title: "Configured artwork") {
+            HStack(alignment: .top, spacing: 12) {
+                ConfiguredLCDArtworkPreview(
+                    image: configuredIconImage,
+                    title: selected.title,
+                    isEmpty: selected.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && configuredIconImage == nil
+                )
+                    .frame(width: 76, height: 76)
+                    .accessibilityLabel("Configured LCD artwork")
 
-            VStack(alignment: .leading, spacing: 7) {
-                Button("Choose image…") {
-                    pendingArtworkSlot = model.artworkSlot(for: model.selectedControlID)
-                    showingIconImporter = pendingArtworkSlot != nil
-                }
+                VStack(alignment: .leading, spacing: 9) {
+                    Text(selected.title.isEmpty ? "No key label" : selected.title)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(selected.title.isEmpty ? .secondary : .primary)
+                        .lineLimit(2)
+
+                    Button("Choose image…") {
+                        pendingArtworkSlot = model.artworkSlot(for: model.selectedControlID)
+                        showingIconImporter = pendingArtworkSlot != nil
+                    }
                     .buttonStyle(.bordered)
-                DeviceConnectionButton(device: model.device, title: "Upload text art") {
-                    model.uploadSelectedArt()
-                }
+
+                    DeviceConnectionButton(device: model.device, title: "Upload text art") {
+                        model.uploadSelectedArt()
+                    }
                     .buttonStyle(.bordered)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
         }
-        .padding(.vertical, 4)
     }
 
     private var agentRadarEditor: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Toggle(isOn: Binding(
-                get: { selected.agentRadarEnabled },
-                set: { model.setAgentRadarEnabled($0, for: model.selectedControlID) }
-            )) {
-                Label("Agent Radar", systemImage: "dot.radiowaves.left.and.right")
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .disabled(model.radarBenchmarkRunning)
-
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(model.agentRadarConnected ? Color.green : Color.secondary)
-                    .frame(width: 6, height: 6)
-                Text(model.agentRadarConnected
-                    ? "Herdr Core · \(model.agentRadarSessionCount) sessions"
-                    : "Waiting for Herdr Core")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                if model.agentRadarHiddenSessionCount > 0 {
-                    Text("· \(model.agentRadarHiddenSessionCount) hidden")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            if selected.agentRadarEnabled {
-                Text("Only Herdr-reported sessions are shown; idle states stay gray.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                if model.agentRadarHasCompletedResults {
-                    Button("Mark visible results reviewed") { model.markVisibleCompletionsReviewed() }
-                        .buttonStyle(.link)
-                        .font(.system(size: 10, weight: .medium))
-                }
-                if model.agentRadarHasFailures {
-                    Button("Mark visible failures resolved") { model.resolveVisibleFailures() }
-                        .buttonStyle(.link)
-                        .font(.system(size: 10, weight: .medium))
-                }
-                HStack {
-                    if model.radarBenchmarkRunning {
-                        Button("Stop breathing benchmark") { model.cancelRadarAnimationBenchmark() }
-                            .buttonStyle(.link)
-                            .font(.system(size: 10, weight: .medium))
-                    } else {
-                        Menu("Benchmark breathing") {
-                            ForEach([2, 4, 6, 8], id: \.self) { fps in
-                                Button("\(fps) fps · 6 seconds") {
-                                    model.startRadarAnimationBenchmark(fps: fps)
-                                }
-                            }
-                        }
-                        .menuStyle(.borderlessButton)
-                        .font(.system(size: 10, weight: .medium))
-                        .disabled(!model.device.isConnected)
+        inspectorSection(title: "Agent Radar") {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: Binding(
+                    get: { selected.agentRadarEnabled },
+                    set: { model.setAgentRadarEnabled($0, for: model.selectedControlID) }
+                )) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Adaptive display")
+                            .font(.callout.weight(.medium))
+                        Text("Live session state appears separately from configured artwork.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
-                    Spacer()
                 }
-                if let status = model.radarBenchmarkStatus {
-                    Text(status)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                .toggleStyle(.switch)
+                .controlSize(.regular)
+                .disabled(model.radarBenchmarkRunning)
+
+                HStack(alignment: .top, spacing: 12) {
+                    LCDArtworkPreview(
+                        image: selected.agentRadarEnabled && model.agentRadarHasActivity ? model.agentRadarPreview : nil,
+                        emptyLabel: selected.agentRadarEnabled ? "Waiting" : "Off"
+                    )
+                    .frame(width: 76, height: 76)
+                    .accessibilityLabel("Live Agent Radar output")
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Live LCD output")
+                            .font(.callout.weight(.medium))
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(model.agentRadarConnected ? Color.green : Color.secondary)
+                                .frame(width: 7, height: 7)
+                            Text(model.agentRadarConnected
+                                ? "Herdr Core · \(model.agentRadarSessionCount) sessions"
+                                : "Waiting for Herdr Core")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        if model.agentRadarHiddenSessionCount > 0 {
+                            Text("\(model.agentRadarHiddenSessionCount) additional sessions hidden")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 2)
+                    Spacer(minLength: 0)
+                }
+
+                if selected.agentRadarEnabled && model.agentRadarHasActivity {
+                    if model.agentRadarHasCompletedResults {
+                        Button("Mark visible results reviewed") { model.markVisibleCompletionsReviewed() }
+                            .buttonStyle(.link)
+                    }
+                    if model.agentRadarHasFailures {
+                        Button("Mark visible failures resolved") { model.resolveVisibleFailures() }
+                            .buttonStyle(.link)
+                    }
                 }
             }
         }
-        .padding(.top, 2)
+    }
+
+    private var activePageNumber: Int {
+        (model.profile.visiblePages.firstIndex(where: { $0.id == model.profile.activePageID }) ?? 0) + 1
+    }
+
+    private func actionSummary(for controlID: String, control: ControlProfile) -> String {
+        switch control.action {
+        case .none:
+            return "No action"
+        case .shortcut:
+            return control.shortcut.isEmpty ? "Shortcut" : control.shortcut
+        case .launchApp:
+            return control.appPath.isEmpty ? "Open app" : URL(fileURLWithPath: control.appPath).deletingPathExtension().lastPathComponent
+        case .shellCommand:
+            return "Shell command"
+        case .previousPage:
+            return "Previous page"
+        case .nextPage:
+            return "Next page"
+        case .pageNavigation:
+            guard let pageID = model.profile.pageID(for: controlID, action: control.action),
+                  let index = model.profile.visiblePages.firstIndex(where: { $0.id == pageID }) else {
+                return "Page navigation"
+            }
+            let page = model.profile.visiblePages[index]
+            return page.name.isEmpty ? "Page \(index + 1)" : page.name
+        }
+    }
+
+    private func controlName(_ id: String) -> String {
+        if id.hasPrefix("key"), let number = Int(id.dropFirst(3)) { return "LCD Key \(number)" }
+        if id.hasPrefix("button") { return "Button B\(id.dropFirst(6))" }
+        if id.hasSuffix("Press") { return "Knob \(id.dropFirst(4).dropLast(5)) · Press" }
+        if id.hasSuffix("CW") { return "Knob \(id.dropFirst(4).dropLast(2)) · CW" }
+        if id.hasSuffix("CCW") { return "Knob \(id.dropFirst(4).dropLast(3)) · CCW" }
+        return "Control"
     }
 
     private var profileChooser: some View {
@@ -493,42 +640,13 @@ struct MainView: View {
                 Label("New Profile…", systemImage: "plus")
             }
         } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "square.stack.3d.up")
-                    .foregroundStyle(Color.cyan)
-                Text(model.profile.name)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 10)
-            .frame(minWidth: 150, maxWidth: 190, minHeight: 34)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            Label(model.profile.name, systemImage: "square.stack.3d.up")
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
         .menuStyle(.borderlessButton)
         .help("Switch or create a local profile")
         .accessibilityLabel("Profile: \(model.profile.name)")
-    }
-
-    private var panelBackground: some View {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor).opacity(0.86))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
-            }
-    }
-
-    private func controlName(_ id: String) -> String {
-        if id.hasPrefix("key"), let number = Int(id.dropFirst(3)) { return "LCD key \(number)" }
-        if id.hasPrefix("button") { return "Bottom button \(id.dropFirst(6))" }
-        if id.hasSuffix("Press") { return "Knob \(id.dropFirst(4).dropLast(5)) press" }
-        if id.hasSuffix("CW") { return "Knob \(id.dropFirst(4).dropLast(2)) clockwise" }
-        if id.hasSuffix("CCW") { return "Knob \(id.dropFirst(4).dropLast(3)) counterclockwise" }
-        return "Control"
     }
 
     private func chooseApplication() {
@@ -540,6 +658,214 @@ struct MainView: View {
         panel.canChooseFiles = true
         if panel.runModal() == .OK, let url = panel.url {
             model.updateControl(model.selectedControlID) { $0.appPath = url.path }
+        }
+    }
+}
+
+private struct ControlTile: View {
+    let index: Int
+    let title: String
+    let iconURL: URL?
+    let actionKind: ActionKind
+    let isSelected: Bool
+    let agentRadarImage: NSImage?
+    let showsAgentRadar: Bool
+    let onSelect: () -> Void
+
+    private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hasConfiguredArtwork: Bool { !trimmedTitle.isEmpty || iconURL != nil }
+    private var caption: String {
+        if !trimmedTitle.isEmpty { return trimmedTitle }
+        if actionKind != .none { return actionKind.shortTitle }
+        return "Key \(index)"
+    }
+
+    var body: some View {
+        Button(action: onSelect) {
+            VStack(spacing: 6) {
+                ZStack {
+                    Rectangle().fill(Color.black)
+
+                    if showsAgentRadar, let agentRadarImage {
+                        Image(nsImage: agentRadarImage)
+                            .resizable()
+                            .interpolation(.none)
+                            .scaledToFit()
+                            .padding(5)
+                    } else if let iconURL, let image = NSImage(contentsOf: iconURL) {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .padding(5)
+                    } else if hasConfiguredArtwork {
+                        VStack(spacing: 6) {
+                            Image(systemName: "square.fill")
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundStyle(Color.cyan)
+                            Text(trimmedTitle)
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.white)
+                        }
+                        .padding(10)
+                    }
+                }
+                .aspectRatio(1, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(isSelected ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: isSelected ? 2 : 1)
+                }
+
+                Text(caption)
+                    .font(.callout.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.78))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("LCD key \(index), \(caption)\(isSelected ? ", selected" : "")")
+    }
+}
+
+private struct PhysicalButtonTile: View {
+    let title: String
+    let summary: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Text(title)
+                    .font(.callout.weight(.semibold))
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, minHeight: 42)
+            .background(isSelected ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(isSelected ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: isSelected ? 1.5 : 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title), configured action: \(summary)\(isSelected ? ", selected" : "")")
+    }
+}
+
+private struct KnobPicker: View {
+    let knob: Int
+    let selectedID: String
+    let select: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Knob \(knob)")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+            HStack(spacing: 4) {
+                knobButton("knob\(knob)CCW", symbol: "arrow.counterclockwise", title: "CCW")
+                knobButton("knob\(knob)Press", symbol: "circle.fill", title: "Press")
+                knobButton("knob\(knob)CW", symbol: "arrow.clockwise", title: "CW")
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func knobButton(_ id: String, symbol: String, title: String) -> some View {
+        Button { select(id) } label: {
+            VStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 34, height: 30)
+                    .background(selectedID == id ? Color.accentColor.opacity(0.15) : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(selectedID == id ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.6), lineWidth: selectedID == id ? 1 : 0.75)
+                    }
+                Text(title)
+                    .font(.caption.weight(selectedID == id ? .semibold : .regular))
+                    .foregroundStyle(selectedID == id ? Color.accentColor : Color.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Configure knob \(knob) \(title.lowercased())")
+        .accessibilityLabel("Knob \(knob) \(title)")
+    }
+}
+
+private struct LCDArtworkPreview: View {
+    let image: NSImage?
+    let emptyLabel: String
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(Color.black)
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.none)
+                    .scaledToFit()
+            } else if !emptyLabel.isEmpty {
+                Text(emptyLabel)
+                    .font(.caption)
+                    .foregroundStyle(Color.white.opacity(0.55))
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+        }
+    }
+}
+
+private struct ConfiguredLCDArtworkPreview: View {
+    let image: NSImage?
+    let title: String
+    let isEmpty: Bool
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(Color.black)
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(4)
+            } else if !isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "square.fill")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(Color.cyan)
+                    Text(title)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                }
+                .padding(5)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
         }
     }
 }
@@ -562,52 +888,15 @@ private struct DeviceConnectionBadge: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            Circle()
-                .fill(color)
-                .frame(width: 7, height: 7)
+            Circle().fill(color).frame(width: 7, height: 7)
             Text(title)
-                .font(.system(size: 12, weight: .medium))
+                .font(.callout.weight(.medium))
                 .foregroundStyle(color)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 11)
-        .frame(minHeight: 34)
-        .background(Color.white.opacity(0.05), in: Capsule())
+        .padding(.horizontal, 3)
+        .help(device.status)
         .accessibilityElement(children: .combine)
-    }
-}
-
-private struct DeviceStatusMessage: View {
-    @ObservedObject var device: DeviceController
-
-    var body: some View {
-        if !device.isConnected && device.status != "Looking for the Stream Dock…" {
-            Text(device.status)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-        }
-    }
-}
-
-private struct DeviceEventSummary: View {
-    @ObservedObject var device: DeviceController
-
-    var body: some View {
-        if !device.eventHistory.isEmpty {
-            VStack(alignment: .leading, spacing: 3) {
-                Label(device.recentEvent, systemImage: "waveform.path")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                let previousEvents = device.eventHistory.dropFirst().prefix(3)
-                if !previousEvents.isEmpty {
-                    Text(previousEvents.joined(separator: "  ·  "))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-            }
-        }
     }
 }
 
@@ -622,128 +911,160 @@ private struct DeviceConnectionButton: View {
     }
 }
 
-private struct ControlTile: View {
-    let index: String
-    let title: String
-    let iconURL: URL?
-    let actionKind: ActionKind
-    let isSelected: Bool
-    let agentRadarImage: NSImage?
-    let showsAgentRadar: Bool
-    let onSelect: () -> Void
+private struct AppearanceMenu: View {
+    @Binding var selection: String
 
-    private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var isEmpty: Bool {
-        trimmedTitle.isEmpty && iconURL == nil && actionKind == .none
-    }
-    private var displayTitle: String {
-        if !trimmedTitle.isEmpty { return trimmedTitle }
-        return actionKind == .none ? "Add action" : actionKind.title
+    private var appearance: InterfaceAppearance {
+        InterfaceAppearance(rawValue: selection) ?? .dark
     }
 
     var body: some View {
-        Button(action: onSelect) {
-            VStack(spacing: 5) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(isEmpty ? Color.black : (isSelected ? Color.cyan.opacity(0.10) : Color.black.opacity(0.28)))
-                    if showsAgentRadar, let agentRadarImage {
-                        Image(nsImage: agentRadarImage)
-                            .resizable()
-                            .interpolation(.none)
-                            .padding(8)
-                    } else if let iconURL, let image = NSImage(contentsOf: iconURL) {
-                        Image(nsImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .padding(8)
-                    } else if !isEmpty {
-                        VStack(spacing: 7) {
-                            Image(systemName: "square.fill")
-                                .font(.system(size: 20, weight: .medium))
-                                .foregroundStyle(isSelected ? Color.cyan : Color.cyan.opacity(0.8))
-                            Text(displayTitle)
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                .lineLimit(2)
-                                .multilineTextAlignment(.center)
-                                .foregroundStyle(trimmedTitle.isEmpty ? Color.secondary : Color.white.opacity(0.88))
-                        }
-                        .padding(10)
+        Menu {
+            ForEach(InterfaceAppearance.allCases) { mode in
+                Button {
+                    selection = mode.rawValue
+                } label: {
+                    if mode == appearance {
+                        Label(mode.title, systemImage: "checkmark")
+                    } else {
+                        Label(mode.title, systemImage: mode.symbol)
                     }
                 }
-                .aspectRatio(1, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(isSelected ? Color.cyan : Color.white.opacity(0.08), lineWidth: isSelected ? 2 : 1)
-                }
-                Text("Key \(index)")
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .foregroundStyle(isSelected ? Color.cyan : .secondary)
             }
-            .frame(maxWidth: .infinity)
+        } label: {
+            Image(systemName: appearance.symbol)
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .menuStyle(.borderlessButton)
+        .help("Appearance: \(appearance.title)")
+        .accessibilityLabel("Appearance: \(appearance.title)")
     }
 }
 
-private struct SmallControlButton: View {
-    let title: String
-    let selected: Bool
-    let action: () -> Void
+@MainActor
+struct ActivityView: View {
+    @ObservedObject var model: AppModel
+    @AppStorage("ShortDock.appearance") private var appearanceValue = InterfaceAppearance.dark.rawValue
+
+    private var appearance: InterfaceAppearance {
+        InterfaceAppearance(rawValue: appearanceValue) ?? .dark
+    }
 
     var body: some View {
-        Button(action: action) {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Activity")
+                        .font(.title2.weight(.semibold))
+                        .tracking(-0.35)
+                    Text("Device events and adaptive display diagnostics")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                AppearanceMenu(selection: $appearanceValue)
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    activitySection(title: "Device status") {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(model.device.isConnected ? Color.green : Color.orange)
+                                .frame(width: 8, height: 8)
+                            Text(model.device.isConnected ? "Connected" : model.device.status)
+                                .font(.callout.weight(.medium))
+                        }
+                        Text(model.activity)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Text("Successful HID writes do not confirm physical rendering.")
+                            .font(.callout)
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    activitySection(title: "Agent Radar benchmark") {
+                        Text(benchmarkTargetDescription)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            if model.radarBenchmarkRunning {
+                                Button("Stop benchmark") { model.cancelRadarAnimationBenchmark() }
+                                    .buttonStyle(.bordered)
+                            } else {
+                                Menu("Run benchmark") {
+                                    ForEach([2, 4, 6, 8], id: \.self) { fps in
+                                        Button("\(fps) fps · 6 seconds") {
+                                            model.startRadarAnimationBenchmark(fps: fps)
+                                        }
+                                    }
+                                }
+                                .disabled(!model.device.isConnected)
+                            }
+
+                            if let status = model.radarBenchmarkStatus {
+                                Text(status)
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+
+                    activitySection(title: "Recent HID input") {
+                        if model.device.eventHistory.isEmpty {
+                            ContentUnavailableView("No HID events yet", systemImage: "waveform.path", description: Text("Button and rotary input will appear here while ShortDock is monitoring the N3."))
+                                .frame(minHeight: 120)
+                        } else {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(model.device.eventHistory.enumerated()), id: \.offset) { _, event in
+                                    Text(event)
+                                        .font(.system(.callout, design: .monospaced))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.vertical, 9)
+                                    if event != model.device.eventHistory.last {
+                                        Divider()
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .background(Color(nsColor: .controlBackgroundColor))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                }
+            }
+            .scrollIndicators(.automatic)
+        }
+        .padding(22)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .preferredColorScheme(appearance.colorScheme)
+    }
+
+    private var benchmarkTargetDescription: String {
+        guard PadPage.isLCDKey(model.selectedControlID) else {
+            return "Select an Agent Radar LCD key in the configuration window."
+        }
+        let keyNumber = Int(model.selectedControlID.dropFirst(3)) ?? 0
+        let key = model.control(model.selectedControlID)
+        guard key.agentRadarEnabled else {
+            return "LCD Key \(keyNumber) is selected. Enable Agent Radar on it to run a benchmark."
+        }
+        return "LCD Key \(keyNumber) on \(model.profile.activePage.name) is selected."
+    }
+
+    @ViewBuilder
+    private func activitySection<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
             Text(title)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-                .frame(maxWidth: .infinity, minHeight: 32)
-                .background(
-                    selected ? Color.cyan.opacity(0.14) : Color.white.opacity(0.06),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(selected ? Color.cyan : Color.white.opacity(0.08), lineWidth: selected ? 1.5 : 1)
-                }
+                .font(.headline)
+            content()
         }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct KnobPicker: View {
-    let knob: Int
-    let selectedID: String
-    let select: (String) -> Void
-
-    var body: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 3) {
-                knobButton("knob\(knob)CCW", symbol: "arrow.counterclockwise", title: "CCW")
-                knobButton("knob\(knob)Press", symbol: "circle.fill", title: "Press")
-                knobButton("knob\(knob)CW", symbol: "arrow.clockwise", title: "CW")
-            }
-            Text("Knob \(knob)")
-                .font(.system(size: 10, weight: .medium, design: .rounded))
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private func knobButton(_ id: String, symbol: String, title: String) -> some View {
-        Button { select(id) } label: {
-            VStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 30, height: 30)
-                    .background(selectedID == id ? Color.cyan.opacity(0.35) : Color.white.opacity(0.08), in: Circle())
-                    .overlay { Circle().stroke(selectedID == id ? Color.cyan : Color.white.opacity(0.08), lineWidth: 1) }
-                Text(title)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .buttonStyle(.plain)
-        .help("Configure knob \(knob) \(title.lowercased())")
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -753,13 +1074,24 @@ private struct MenuBarStatusView: View {
 
     var body: some View {
         Text(device.status)
-            .font(.system(size: 12, weight: .medium))
-        if !device.eventHistory.isEmpty {
-            Text(device.recentEvent)
-                .font(.system(size: 11))
-        }
+            .font(.callout.weight(.medium))
         Divider()
         Button("Open configuration") { openWindow(id: "main") }
+        Button("Open Activity") { openWindow(id: "activity") }
         Button("Quit ShortDock") { NSApp.terminate(nil) }
+    }
+}
+
+private extension ActionKind {
+    var shortTitle: String {
+        switch self {
+        case .none: return "No action"
+        case .shortcut: return "Shortcut"
+        case .launchApp: return "Open app"
+        case .shellCommand: return "Shell command"
+        case .previousPage: return "Previous page"
+        case .nextPage: return "Next page"
+        case .pageNavigation: return "Page navigation"
+        }
     }
 }
