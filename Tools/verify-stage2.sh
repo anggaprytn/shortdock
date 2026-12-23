@@ -3,12 +3,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUTPUT_DIR="$ROOT_DIR/build/verification"
+HOST_ARCH="$(uname -m)"
 mkdir -p "$OUTPUT_DIR"
 
 swiftc \
   -swift-version 5 \
   -parse-as-library \
-  -target arm64-apple-macosx14.0 \
+  -target "${HOST_ARCH}-apple-macosx14.0" \
   "$ROOT_DIR/Sources/Models.swift" \
   "$ROOT_DIR/Sources/HIDInputParser.swift" \
   "$ROOT_DIR/Sources/ShellCommandRunner.swift" \
