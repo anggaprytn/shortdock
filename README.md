@@ -2,7 +2,7 @@
 
 ShortDock is a native macOS command deck for the Mirabox Stream Dock N3. Configure its LCD keys, physical controls, profiles, and Mac actions in one local app.
 
-> **Screenshot:** pending manual QA. A clean capture will be added here before publication.
+![ShortDock configuration window](docs/assets/shortdock.jpeg)
 
 ## Requirements
 
