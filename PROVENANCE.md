@@ -8,7 +8,7 @@ The protocol notes refer to public Mirabox/AJAZZ documentation and community pro
 
 ## Assets and private data
 
-`Resources/ShortDock-Icon-Source.png` is the artwork supplied by the user for ShortDock. The icon representations in `Resources/` are derived from that artwork. No user profile files or shell commands are part of this repository. The connected device's serial number was removed from the migrated documentation; source code reads the serial dynamically only to describe the connected device in the app.
+`Resources/ShortDock-Icon-Source.png` is the artwork supplied by the user for ShortDock. The icon representations in `Resources/` are derived from that artwork. No user profile files or shell commands are part of this repository. The connected device's serial number was removed from the migrated documentation and is not read by ShortDock.
 
 ## License status
 

@@ -85,7 +85,6 @@ private final class HIDOutputQueue: @unchecked Sendable {
 final class DeviceController: ObservableObject {
     @Published private(set) var isConnected = false
     @Published private(set) var status = "Looking for the Stream Dock…"
-    @Published private(set) var deviceDescription = ""
     @Published private(set) var recentEvent = "No button events yet"
     @Published private(set) var eventHistory: [String] = []
 
@@ -210,7 +209,6 @@ final class DeviceController: ObservableObject {
         if activeDevice != nil { detach() }
 
         let product = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? "Stream Dock"
-        let serial = IOHIDDeviceGetProperty(device, kIOHIDSerialNumberKey as CFString) as? String ?? ""
         activeDevice = device
         activeOutputGeneration = outputQueue.beginSession()
 
@@ -222,7 +220,6 @@ final class DeviceController: ObservableObject {
         }
 
         isConnected = true
-        deviceDescription = serial.isEmpty ? product : "\(product) · \(serial)"
         status = "Connected · \(product)"
 
         // Keep connection setup ordered before the profile image sync.

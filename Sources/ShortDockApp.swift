@@ -34,6 +34,11 @@ struct MainView: View {
 
     private var selected: ControlProfile { model.control(model.selectedControlID) }
     private var selectedIsLCD: Bool { model.selectedControlID.hasPrefix("key") }
+    private var deviceStatusDetail: String? {
+        let status = model.device.status
+        guard status != "Looking for the Stream Dock…", !status.hasPrefix("Connected ·") else { return nil }
+        return status
+    }
 
     var body: some View {
         VStack(spacing: 18) {
@@ -49,16 +54,14 @@ struct MainView: View {
             HStack(spacing: 8) {
                 Image(systemName: "bolt.horizontal.circle.fill")
                     .foregroundStyle(Color.cyan)
-                Text("ShortDock stays in the menu bar and runs macros while it is open.")
+                Text("ShortDock runs from the menu bar.")
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("Profiles are local")
-                    .foregroundStyle(.secondary)
             }
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 4)
         }
-        .padding(24)
+        .padding(20)
         .background(Color(nsColor: .windowBackgroundColor))
         .fileImporter(isPresented: $showingIconImporter, allowedContentTypes: [.image], allowsMultipleSelection: false) { result in
             switch result {
@@ -90,19 +93,15 @@ struct MainView: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text("ShortDock")
-                    .font(.system(size: 25, weight: .bold, design: .rounded))
-                Text("A lightweight control surface for your Stream Dock")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 23, weight: .bold, design: .rounded))
             }
             Spacer()
             HStack(spacing: 8) {
                 Circle()
                     .fill(model.device.isConnected ? Color.green : Color.orange)
                     .frame(width: 8, height: 8)
-                Text(model.device.isConnected ? "DEVICE CONNECTED" : "SEARCHING FOR DEVICE")
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .tracking(0.8)
+                Text(model.device.isConnected ? "Connected" : "Searching…")
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(model.device.isConnected ? Color.green : Color.orange)
             }
             .padding(.horizontal, 12)
@@ -121,47 +120,27 @@ struct MainView: View {
     }
 
     private var devicePanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("YOUR MACRO PAD")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .tracking(1.2)
-                        .foregroundStyle(Color.cyan)
-                    Text("Mirabox N3 · 6 LCD keys")
-                        .font(.system(size: 18, weight: .semibold, design: .rounded))
-                }
-                Spacer()
-                Image(systemName: "cable.connector")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(model.device.isConnected ? Color.green : Color.secondary)
-            }
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Mirabox N3")
+                .font(.system(size: 17, weight: .semibold, design: .rounded))
 
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
                 ForEach(1...6, id: \.self) { key in
                     let id = "key\(key)"
                     ControlTile(
-                        id: id,
                         index: "\(key)",
                         title: model.control(id).title,
                         iconURL: model.iconURL(for: id),
-                        isSelected: model.selectedControlID == id,
-                        isPressed: false
+                        isSelected: model.selectedControlID == id
                     ) { model.selectControl(id) }
                 }
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("BOTTOM BUTTONS")
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .tracking(0.9)
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    ForEach(7...9, id: \.self) { button in
-                        let id = "button\(button)"
-                        SmallControlButton(title: "B\(button)", selected: model.selectedControlID == id) {
-                            model.selectControl(id)
-                        }
+            HStack(spacing: 8) {
+                ForEach(7...9, id: \.self) { button in
+                    let id = "button\(button)"
+                    SmallControlButton(title: "B\(button)", selected: model.selectedControlID == id) {
+                        model.selectControl(id)
                     }
                 }
             }
@@ -190,21 +169,12 @@ struct MainView: View {
             }
             .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(model.device.status)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(model.device.isConnected ? Color.green : Color.secondary)
-                if !model.device.deviceDescription.isEmpty {
-                    Text(model.device.deviceDescription)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                }
-                Text(model.device.recentEvent)
+            if let deviceStatusDetail {
+                Text(deviceStatusDetail)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.72))
-                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
-            .padding(.top, 3)
         }
         .padding(18)
         .background(panelBackground)
@@ -213,67 +183,56 @@ struct MainView: View {
     private var editorPanel: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("CONFIGURE CONTROL")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .tracking(1.2)
-                        .foregroundStyle(Color.cyan)
-                    Text(controlName(model.selectedControlID))
-                        .font(.system(size: 23, weight: .bold, design: .rounded))
-                }
+                Text(controlName(model.selectedControlID))
+                    .font(.system(size: 21, weight: .bold, design: .rounded))
                 Spacer()
                 profileChooser
             }
 
-            GroupBox {
-                VStack(alignment: .leading, spacing: 11) {
-                    Text("Button label")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    TextField("For example: Build", text: Binding(
-                        get: { selected.title },
-                        set: { value in model.updateControl(model.selectedControlID) { $0.title = value } }
-                    ))
-                    .textFieldStyle(.roundedBorder)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Label")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                TextField("For example: Build", text: Binding(
+                    get: { selected.title },
+                    set: { value in model.updateControl(model.selectedControlID) { $0.title = value } }
+                ))
+                .textFieldStyle(.roundedBorder)
 
+                HStack {
                     Text("Action")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .padding(.top, 3)
+                    Spacer()
                     Picker("Action", selection: Binding(
                         get: { selected.action },
                         set: { value in model.updateControl(model.selectedControlID) { $0.action = value } }
                     )) {
                         ForEach(ActionKind.allCases) { kind in Text(kind.title).tag(kind) }
                     }
-                    .labelsHidden()
-
-                    actionEditor
+                    .frame(maxWidth: 245)
                 }
+                actionEditor
             }
-            .groupBoxStyle(ShortDockGroupBoxStyle())
 
             if selectedIsLCD {
                 iconEditor
             }
 
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 7) {
-                    Image(systemName: "waveform.path")
-                        .foregroundStyle(Color.cyan)
-                    Text(model.device.recentEvent)
-                        .font(.system(size: 12, weight: .medium))
-                }
-                if !model.device.eventHistory.isEmpty {
-                    Text(model.device.eventHistory.prefix(4).joined(separator: "  ·  "))
-                        .font(.system(size: 10))
+            if !model.device.eventHistory.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label(model.device.recentEvent, systemImage: "waveform.path")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    let previousEvents = model.device.eventHistory.dropFirst().prefix(3)
+                    if !previousEvents.isEmpty {
+                        Text(previousEvents.joined(separator: "  ·  "))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             Spacer(minLength: 0)
             HStack {
@@ -326,9 +285,6 @@ struct MainView: View {
                     Button("Choose app…") { chooseApplication() }
                         .buttonStyle(.bordered)
                 }
-                Text("ShortDock opens the selected app as your macOS user.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
             }
             .padding(.top, 5)
         case .shellCommand:
@@ -369,44 +325,37 @@ struct MainView: View {
     }
 
     private var iconEditor: some View {
-        GroupBox {
-            HStack(spacing: 13) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.black.opacity(0.25))
-                        .frame(width: 66, height: 66)
-                    if let url = model.iconURL(for: model.selectedControlID), let image = NSImage(contentsOf: url) {
-                        Image(nsImage: image)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 60, height: 60)
-                            .clipShape(RoundedRectangle(cornerRadius: 7))
-                    } else {
-                        Text(selected.title.isEmpty ? "ICON" : String(selected.title.prefix(6)))
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .frame(width: 60, height: 60)
-                            .background(Color.cyan.opacity(0.32), in: RoundedRectangle(cornerRadius: 7))
-                    }
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.black.opacity(0.25))
+                if let url = model.iconURL(for: model.selectedControlID), let image = NSImage(contentsOf: url) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(4)
+                } else {
+                    Text(selected.title.isEmpty ? "ICON" : String(selected.title.prefix(6)))
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(4)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.cyan.opacity(0.32), in: RoundedRectangle(cornerRadius: 7))
                 }
-                VStack(alignment: .leading, spacing: 7) {
-                    Text("Key icon")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("ShortDock converts images to 64 × 64 JPEG for this pad.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        Button("Choose image…") { showingIconImporter = true }
-                            .buttonStyle(.bordered)
-                        Button("Upload text art") { model.uploadSelectedArt() }
-                            .buttonStyle(.bordered)
-                            .disabled(!model.device.isConnected)
-                    }
-                }
-                Spacer(minLength: 0)
             }
+            .frame(width: 60, height: 60)
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 7) {
+                Button("Choose image…") { showingIconImporter = true }
+                    .buttonStyle(.bordered)
+                Button("Upload text art") { model.uploadSelectedArt() }
+                    .buttonStyle(.bordered)
+                    .disabled(!model.device.isConnected)
+            }
+            Spacer(minLength: 0)
         }
-        .groupBoxStyle(ShortDockGroupBoxStyle())
+        .padding(.vertical, 4)
     }
 
     private var profileChooser: some View {
@@ -461,51 +410,48 @@ struct MainView: View {
 }
 
 private struct ControlTile: View {
-    let id: String
     let index: String
     let title: String
     let iconURL: URL?
     let isSelected: Bool
-    let isPressed: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isPressed ? Color.cyan.opacity(0.3) : Color.black.opacity(0.28))
-                if let iconURL, let image = NSImage(contentsOf: iconURL) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .padding(2)
-                } else {
-                    VStack(spacing: 5) {
-                        Image(systemName: "square.fill")
-                            .font(.system(size: 20, weight: .light))
-                            .foregroundStyle(Color.cyan.opacity(0.8))
-                        Text(title.isEmpty ? "KEY \(index)" : title.uppercased())
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .lineLimit(1)
-                            .foregroundStyle(.white.opacity(0.88))
+            VStack(spacing: 5) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.black.opacity(0.28))
+                    if let iconURL, let image = NSImage(contentsOf: iconURL) {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .padding(8)
+                    } else {
+                        VStack(spacing: 7) {
+                            Image(systemName: "square.fill")
+                                .font(.system(size: 22, weight: .light))
+                                .foregroundStyle(Color.cyan.opacity(0.8))
+                            Text(title.isEmpty ? "Key" : title)
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.white.opacity(0.88))
+                        }
+                        .padding(10)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                Text(index)
-                    .font(.system(size: 9, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(.black.opacity(0.52), in: Capsule())
-                    .padding(7)
+                .aspectRatio(1, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(isSelected ? Color.cyan : Color.white.opacity(0.08), lineWidth: isSelected ? 2 : 1)
+                }
+                Text("Key \(index)")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(isSelected ? Color.cyan : .secondary)
             }
-            .frame(height: 88)
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(isSelected ? Color.cyan : Color.white.opacity(0.08), lineWidth: isSelected ? 2 : 1)
-            }
+            .frame(maxWidth: .infinity)
         }
         .buttonStyle(.plain)
     }
@@ -518,19 +464,14 @@ private struct SmallControlButton: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 4) {
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(Color.white.opacity(0.08))
-                    .overlay { Text(title).font(.system(size: 12, weight: .bold, design: .rounded)) }
-                    .frame(height: 28)
-                Text("Button")
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
+            Text(title)
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1) }
             .frame(maxWidth: .infinity)
-            .padding(5)
-            .background(selected ? Color.cyan.opacity(0.13) : Color.clear, in: RoundedRectangle(cornerRadius: 9))
-            .overlay { RoundedRectangle(cornerRadius: 9).stroke(selected ? Color.cyan : Color.white.opacity(0.07), lineWidth: 1) }
+            .background(selected ? Color.cyan.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(selected ? Color.cyan : .clear, lineWidth: 1.5) }
         }
         .buttonStyle(.plain)
     }
@@ -548,9 +489,8 @@ private struct KnobPicker: View {
                 knobButton("knob\(knob)Press", symbol: "circle.fill", title: "Press")
                 knobButton("knob\(knob)CW", symbol: "arrow.clockwise", title: "CW")
             }
-            Text("KNOB \(knob)")
-                .font(.system(size: 9, weight: .bold, design: .rounded))
-                .tracking(0.5)
+            Text("Knob \(knob)")
+                .font(.system(size: 10, weight: .medium, design: .rounded))
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
@@ -571,17 +511,6 @@ private struct KnobPicker: View {
         }
         .buttonStyle(.plain)
         .help("Configure knob \(knob) \(title.lowercased())")
-    }
-}
-
-private struct ShortDockGroupBoxStyle: GroupBoxStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            configuration.content
-        }
-        .padding(13)
-        .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.06), lineWidth: 1) }
     }
 }
 
