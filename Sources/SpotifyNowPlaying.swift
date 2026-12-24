@@ -12,6 +12,36 @@ enum SpotifyPlaybackState: String, Equatable, Sendable {
     case unavailable
 }
 
+struct SpotifyRotaryFeedbackConfiguration: Codable, Equatable {
+    static let allowedDurationSeconds = 1...30
+
+    var isEnabled: Bool
+    var targetKey: Int
+    var durationSeconds: Int
+
+    init(isEnabled: Bool = true, targetKey: Int = 5, durationSeconds: Int = 5) {
+        self.isEnabled = isEnabled
+        self.targetKey = min(6, max(1, targetKey))
+        self.durationSeconds = min(
+            Self.allowedDurationSeconds.upperBound,
+            max(Self.allowedDurationSeconds.lowerBound, durationSeconds)
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled, targetKey, durationSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            isEnabled: (try? values.decode(Bool.self, forKey: .isEnabled)) ?? true,
+            targetKey: (try? values.decode(Int.self, forKey: .targetKey)) ?? 5,
+            durationSeconds: (try? values.decode(Int.self, forKey: .durationSeconds)) ?? 5
+        )
+    }
+}
+
 struct SpotifyNowPlayingSnapshot: Equatable, Sendable {
     let state: SpotifyPlaybackState
     let trackID: String?
@@ -37,6 +67,39 @@ struct SpotifyNowPlayingSnapshot: Equatable, Sendable {
         (state == .playing || state == .paused)
             && artworkURL != nil
             && artworkData != nil
+    }
+}
+
+struct SpotifyRotaryFeedbackSession: Equatable {
+    let slot: LCDArtworkSlot
+    let generation: UInt64
+    private(set) var snapshot: SpotifyNowPlayingSnapshot
+    private(set) var expiresAtUptime: TimeInterval
+
+    init(
+        slot: LCDArtworkSlot,
+        generation: UInt64,
+        snapshot: SpotifyNowPlayingSnapshot,
+        durationSeconds: Int,
+        confirmedAtUptime: TimeInterval
+    ) {
+        self.slot = slot
+        self.generation = generation
+        self.snapshot = snapshot
+        expiresAtUptime = confirmedAtUptime + TimeInterval(durationSeconds)
+    }
+
+    mutating func recordConfirmedTrack(
+        _ snapshot: SpotifyNowPlayingSnapshot,
+        durationSeconds: Int,
+        at uptime: TimeInterval
+    ) {
+        self.snapshot = snapshot
+        expiresAtUptime = uptime + TimeInterval(durationSeconds)
+    }
+
+    func hasExpired(at uptime: TimeInterval) -> Bool {
+        uptime >= expiresAtUptime
     }
 }
 

@@ -48,7 +48,13 @@ final class AppModel: ObservableObject {
     private var systemVolumeFeedbackTask: Task<Void, Never>?
     private var systemVolumeFeedbackGeneration: UInt64 = 0
     private var systemVolumeFeedbackState = SystemVolumeFeedbackState.unavailable
-    private var deferredSystemVolumeFeedbackRestore: LCDArtworkSlot?
+    private var spotifyRotaryFeedbackSession: SpotifyRotaryFeedbackSession?
+    private var spotifyRotaryFeedbackTask: Task<Void, Never>?
+    private var spotifyRotaryFeedbackRetryTask: Task<Void, Never>?
+    private var spotifyRotaryFeedbackRequestTask: Task<Void, Never>?
+    private var spotifyRotaryFeedbackRequestToken: LiveTileCancellationToken?
+    private var spotifyRotaryFeedbackGeneration: UInt64 = 0
+    private var deferredTransientArtworkRestores: Set<LCDArtworkSlot> = []
     private var radarBenchmarkTask: Task<Void, Never>?
     private var radarBenchmarkSlot: LCDArtworkSlot?
     private var radarBenchmarkShouldRestoreArtwork = true
@@ -174,9 +180,14 @@ final class AppModel: ObservableObject {
             ) { return }
             let eventProfileID = self.profile.id
             let eventPageID = self.profile.activePageID
+            let knownSpotifyTrackID = self.spotifyNowPlayingSnapshot?.trackID
             let showsVolumeFeedback = Self.isSystemVolumeFeedbackAction(id: id, control: control)
             let requestsSpotifyRefresh = control.action == .systemMediaKey
                 && [.previousTrack, .playPause, .nextTrack].contains(control.systemMediaKey)
+            let spotifyRotaryFeedbackAction = PadProfile.spotifyRotaryFeedbackAction(for: id, control: control)
+            let cancelsPendingSpotifyFeedback = id == "knob1Press"
+                && control.action == .systemMediaKey
+                && control.systemMediaKey == .playPause
             self.runner.run(control) { [weak self] dispatched in
                 guard dispatched, let self else { return }
                 if showsVolumeFeedback,
@@ -185,7 +196,22 @@ final class AppModel: ObservableObject {
                     self.showSystemVolumeFeedback(profileID: eventProfileID, pageID: eventPageID)
                 }
                 if requestsSpotifyRefresh {
-                    self.requestSpotifyNowPlayingRefresh()
+                    if cancelsPendingSpotifyFeedback {
+                        self.cancelPendingSpotifyRotaryFeedbackRefresh()
+                    }
+                    if let spotifyRotaryFeedbackAction,
+                       self.profile.spotifyRotaryFeedback.isEnabled,
+                       self.profile.id == eventProfileID,
+                       self.profile.activePageID == eventPageID {
+                        self.beginSpotifyRotaryFeedback(
+                            action: spotifyRotaryFeedbackAction,
+                            knownPreviousTrackID: knownSpotifyTrackID,
+                            profileID: eventProfileID,
+                            pageID: eventPageID
+                        )
+                    } else {
+                        self.requestSpotifyNowPlayingRefresh()
+                    }
                 }
                 guard let radarSlot, let visibleRadarFrame,
                       self.profile.id == radarSlot.profileID,
@@ -201,6 +227,7 @@ final class AppModel: ObservableObject {
         device.onDisconnected = { [weak self] in
             guard let self else { return }
             self.cancelSystemVolumeFeedback(restoreUnderlying: false)
+            self.cancelSpotifyRotaryFeedback(restoreUnderlying: false)
             self.pageTransitions.disconnect()
             self.displayedRadarFrames.removeAll()
             self.displayedLiveTileArtwork.removeAll()
@@ -229,6 +256,8 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 self.liveTileMonitors.values.forEach { $0.setEnabled(false) }
                 self.liveTileMonitors.removeAll()
+                self.cancelSystemVolumeFeedback(restoreUnderlying: false)
+                self.cancelSpotifyRotaryFeedback(restoreUnderlying: false)
                 self.invalidateSpotifyNowPlayingState()
             }
         }
@@ -406,7 +435,214 @@ final class AppModel: ObservableObject {
     }
 
     private func requestSpotifyNowPlayingRefresh() {
-        liveTileMonitors[.spotifyNowPlaying]?.requestImmediateRefresh()
+        requestSpotifyNowPlayingRefresh(completion: nil)
+    }
+
+    private func requestSpotifyNowPlayingRefresh(
+        completion: ((SpotifyNowPlayingSnapshot?) -> Void)?
+    ) {
+        if let monitor = liveTileMonitors[.spotifyNowPlaying], monitor.isEnabled {
+            monitor.requestImmediateRefresh { payload in
+                completion?(payload?.spotify)
+            }
+            return
+        }
+        guard let completion else { return }
+
+        spotifyRotaryFeedbackRequestToken?.cancel()
+        spotifyRotaryFeedbackRequestTask?.cancel()
+        let token = LiveTileCancellationToken()
+        spotifyRotaryFeedbackRequestToken = token
+        let source = SpotifyNowPlayingDataSource()
+        spotifyRotaryFeedbackRequestTask = Task { @MainActor [weak self] in
+            let payload = await Task.detached(priority: .userInitiated) { () -> LiveTilePayload? in
+                let deadline = ProcessInfo.processInfo.systemUptime + 10
+                while !token.isCancelled, ProcessInfo.processInfo.systemUptime < deadline {
+                    do {
+                        return try LiveTileExecutionGate.run(
+                            key: source.executionKey,
+                            cancellation: token
+                        ) {
+                            try source.collect(cancellation: token)
+                        }
+                    } catch let error as LiveTileExecutionError where error == .alreadyRunning {
+                        do {
+                            try await Task.sleep(nanoseconds: 100_000_000)
+                        } catch {
+                            return nil
+                        }
+                    } catch {
+                        return nil
+                    }
+                }
+                return nil
+            }.value
+            guard let self, self.spotifyRotaryFeedbackRequestToken === token else { return }
+            self.spotifyRotaryFeedbackRequestToken = nil
+            self.spotifyRotaryFeedbackRequestTask = nil
+            completion(payload?.spotify)
+        }
+    }
+
+    private func beginSpotifyRotaryFeedback(
+        action: SystemMediaKeyAction,
+        knownPreviousTrackID: String?,
+        profileID: String,
+        pageID: String
+    ) {
+        let configuration = profile.spotifyRotaryFeedback
+        guard configuration.isEnabled,
+              action == .nextTrack || action == .previousTrack,
+              profile.id == profileID,
+              profile.activePageID == pageID,
+              device.isConnected,
+              (1...6).contains(configuration.targetKey) else { return }
+
+        cancelPendingSpotifyRotaryFeedbackRefresh()
+        spotifyRotaryFeedbackGeneration &+= 1
+        let generation = spotifyRotaryFeedbackGeneration
+        let slot = LCDArtworkSlot(
+            profileID: profileID,
+            pageID: pageID,
+            keyID: "key\(configuration.targetKey)"
+        )
+        requestSpotifyNowPlayingRefresh { [weak self] snapshot in
+            self?.handleSpotifyRotaryFeedbackRefresh(
+                snapshot,
+                knownPreviousTrackID: knownPreviousTrackID,
+                slot: slot,
+                generation: generation,
+                attempt: 0
+            )
+        }
+    }
+
+    private func handleSpotifyRotaryFeedbackRefresh(
+        _ snapshot: SpotifyNowPlayingSnapshot?,
+        knownPreviousTrackID: String?,
+        slot: LCDArtworkSlot,
+        generation: UInt64,
+        attempt: Int
+    ) {
+        guard spotifyRotaryFeedbackGeneration == generation,
+              profile.id == slot.profileID,
+              profile.activePageID == slot.pageID,
+              profile.spotifyRotaryFeedback.isEnabled,
+              profile.spotifyRotaryFeedback.targetKey == Int(slot.keyID.dropFirst(3)),
+              device.isConnected else { return }
+
+        if let snapshot,
+           snapshot.state == .playing || snapshot.state == .paused,
+           let trackID = snapshot.trackID,
+           knownPreviousTrackID.map({ $0 != trackID }) ?? true {
+            if snapshot.hasDisplayableArtwork {
+                showSpotifyRotaryFeedback(snapshot, slot: slot, generation: generation)
+                return
+            }
+            guard snapshot.artworkURL != nil else { return }
+        } else if let snapshot,
+                  snapshot.state != .playing && snapshot.state != .paused {
+            return
+        }
+
+        guard attempt < 8 else { return }
+        spotifyRotaryFeedbackRetryTask?.cancel()
+        spotifyRotaryFeedbackRetryTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 150_000_000)
+            } catch {
+                return
+            }
+            guard let self, self.spotifyRotaryFeedbackGeneration == generation else { return }
+            self.requestSpotifyNowPlayingRefresh { [weak self] nextSnapshot in
+                self?.handleSpotifyRotaryFeedbackRefresh(
+                    nextSnapshot,
+                    knownPreviousTrackID: knownPreviousTrackID,
+                    slot: slot,
+                    generation: generation,
+                    attempt: attempt + 1
+                )
+            }
+        }
+    }
+
+    private func showSpotifyRotaryFeedback(
+        _ snapshot: SpotifyNowPlayingSnapshot,
+        slot: LCDArtworkSlot,
+        generation: UInt64
+    ) {
+        let configuration = profile.spotifyRotaryFeedback
+        guard configuration.isEnabled else { return }
+
+        if radarBenchmarkSlot == slot { cancelRadarAnimationBenchmark(restoreArtwork: false) }
+        spotifyRotaryFeedbackTask?.cancel()
+        spotifyRotaryFeedbackSession = SpotifyRotaryFeedbackSession(
+            slot: slot,
+            generation: generation,
+            snapshot: snapshot,
+            durationSeconds: configuration.durationSeconds,
+            confirmedAtUptime: ProcessInfo.processInfo.systemUptime
+        )
+        uploadSpotifyRotaryFeedbackArtwork(for: slot)
+        let duration = UInt64(configuration.durationSeconds) * 1_000_000_000
+        spotifyRotaryFeedbackTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: duration)
+            } catch {
+                return
+            }
+            self?.finishSpotifyRotaryFeedback(generation: generation)
+        }
+    }
+
+    private func uploadSpotifyRotaryFeedbackArtwork(for slot: LCDArtworkSlot) {
+        guard let session = spotifyRotaryFeedbackSession,
+              session.slot == slot,
+              systemVolumeFeedbackSession?.slot != slot,
+              device.isConnected,
+              profile.id == slot.profileID,
+              profile.activePageID == slot.pageID,
+              pageTransitions.isReady(for: slot),
+              let key = Int(slot.keyID.dropFirst(3)),
+              let bitmap = SpotifyNowPlayingArtworkRenderer.render(session.snapshot) else { return }
+        _ = device.uploadArtwork(
+            bitmap,
+            to: key,
+            sourceKind: .liveTile,
+            updatesStatus: false
+        )
+    }
+
+    private func finishSpotifyRotaryFeedback(generation: UInt64) {
+        guard let session = spotifyRotaryFeedbackSession,
+              session.generation == generation else { return }
+        spotifyRotaryFeedbackTask = nil
+        spotifyRotaryFeedbackSession = nil
+        restoreUnderlyingArtwork(for: session.slot)
+    }
+
+    private func cancelSpotifyRotaryFeedback(restoreUnderlying: Bool) {
+        let previous = spotifyRotaryFeedbackSession
+        cancelPendingSpotifyRotaryFeedbackRefresh()
+        spotifyRotaryFeedbackTask?.cancel()
+        spotifyRotaryFeedbackTask = nil
+        spotifyRotaryFeedbackSession = nil
+        if restoreUnderlying, let previous {
+            restoreUnderlyingArtwork(for: previous.slot)
+        } else if let previous {
+            deferredTransientArtworkRestores.remove(previous.slot)
+        }
+    }
+
+    private func cancelPendingSpotifyRotaryFeedbackRefresh() {
+        spotifyRotaryFeedbackGeneration &+= 1
+        spotifyRotaryFeedbackRetryTask?.cancel()
+        spotifyRotaryFeedbackRequestToken?.cancel()
+        spotifyRotaryFeedbackRequestTask?.cancel()
+        spotifyRotaryFeedbackRetryTask = nil
+        spotifyRotaryFeedbackRequestToken = nil
+        spotifyRotaryFeedbackRequestTask = nil
+        liveTileMonitors[.spotifyNowPlaying]?.cancelPendingImmediateRefreshCompletions()
     }
 
     func cancelShellCommand() {
@@ -453,6 +689,13 @@ final class AppModel: ObservableObject {
         profile.systemVolumeFeedback = configuration
         persist()
         cancelSystemVolumeFeedback(restoreUnderlying: true)
+    }
+
+    func setSpotifyRotaryFeedback(_ configuration: SpotifyRotaryFeedbackConfiguration) {
+        guard profile.spotifyRotaryFeedback != configuration else { return }
+        profile.spotifyRotaryFeedback = configuration
+        persist()
+        cancelSpotifyRotaryFeedback(restoreUnderlying: true)
     }
 
     func artworkSlot(for controlID: String) -> LCDArtworkSlot? {
@@ -670,6 +913,7 @@ final class AppModel: ObservableObject {
         guard profile.selectPage(pageID) else { return }
         invalidateSpotifyNowPlayingState()
         cancelSystemVolumeFeedback(restoreUnderlying: false)
+        cancelSpotifyRotaryFeedback(restoreUnderlying: false)
         cancelCustomLiveTileTest()
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         selectedControlID = "key1"
@@ -689,6 +933,7 @@ final class AppModel: ObservableObject {
         guard profile.movePage(by: offset) else { return }
         invalidateSpotifyNowPlayingState()
         cancelSystemVolumeFeedback(restoreUnderlying: false)
+        cancelSpotifyRotaryFeedback(restoreUnderlying: false)
         cancelCustomLiveTileTest()
         persist()
         configureLiveTileMonitoring()
@@ -709,6 +954,7 @@ final class AppModel: ObservableObject {
 
     func createProfile(named name: String = "Profile") {
         cancelSystemVolumeFeedback(restoreUnderlying: false)
+        cancelSpotifyRotaryFeedback(restoreUnderlying: false)
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         cancelCustomLiveTileTest()
         do {
@@ -741,6 +987,7 @@ final class AppModel: ObservableObject {
             return
         }
         cancelSystemVolumeFeedback(restoreUnderlying: false)
+        cancelSpotifyRotaryFeedback(restoreUnderlying: false)
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         cancelCustomLiveTileTest()
         var newProfile = loaded.profile
@@ -830,6 +1077,7 @@ final class AppModel: ObservableObject {
             ).profile
             let restoredPreferences = try profiles.applyBackup(backupInspection, currentPreferences: currentPreferences)
             cancelSystemVolumeFeedback(restoreUnderlying: false)
+            cancelSpotifyRotaryFeedback(restoreUnderlying: false)
             cancelRadarAnimationBenchmark(restoreArtwork: false)
             cancelCustomLiveTileTest()
             liveTileMonitors.values.forEach { $0.setEnabled(false) }
@@ -956,6 +1204,7 @@ final class AppModel: ObservableObject {
         var liveTileSlots: [LCDArtworkSlot: Data] = [:]
         var images: [LCDArtworkUpload] = []
         var volumeFeedbackSlotIncluded: LCDArtworkSlot?
+        var spotifyFeedbackSlotIncluded: LCDArtworkSlot?
         for key in 1...6 {
             let id = "key\(key)"
             let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
@@ -964,6 +1213,13 @@ final class AppModel: ObservableObject {
                let bitmap = SystemVolumeFeedbackRenderer.makeBitmap(state: systemVolumeFeedbackState) {
                 images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .systemVolumeFeedback))
                 volumeFeedbackSlotIncluded = slot
+                continue
+            }
+            if let session = spotifyRotaryFeedbackSession,
+               session.slot == slot,
+               let bitmap = SpotifyNowPlayingArtworkRenderer.render(session.snapshot) {
+                images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .liveTile))
+                spotifyFeedbackSlotIncluded = slot
                 continue
             }
             let control = profile.control(id, pageID: pageID)
@@ -1005,6 +1261,7 @@ final class AppModel: ObservableObject {
             return
         }
         let includedVolumeFeedbackSlot = volumeFeedbackSlotIncluded
+        let includedSpotifyFeedbackSlot = spotifyFeedbackSlotIncluded
 
         let queued = device.uploadArtworkBatch(images, operationVersion: transition.version) { [weak self] succeeded in
             guard let self, self.pageTransitions.finish(transition, succeeded: succeeded) else { return }
@@ -1013,10 +1270,10 @@ final class AppModel: ObservableObject {
                 self.displayedRadarFrames.merge(radarSlots) { _, new in new }
                 self.displayedLiveTileArtwork.merge(liveTileSlots) { _, new in new }
                 self.activity = "Synced page \(page.name) · HID writes accepted"
-                self.reconcileSystemVolumeFeedbackAfterPageSync(
+                self.reconcileTransientArtworkAfterPageSync(
                     profileID: profileID,
                     pageID: pageID,
-                    includedSlot: includedVolumeFeedbackSlot
+                    includedSlots: [includedVolumeFeedbackSlot, includedSpotifyFeedbackSlot].compactMap { $0 }
                 )
                 self.uploadRadarOverlayIfNeeded(self.currentRadarFrame)
                 self.uploadLiveTileArtworkIfNeeded()
@@ -1046,6 +1303,10 @@ final class AppModel: ObservableObject {
         let slot = LCDArtworkSlot(profileID: profile.id, pageID: pageID, keyID: id)
         if systemVolumeFeedbackSession?.slot == slot {
             uploadSystemVolumeFeedbackArtwork(for: slot)
+            return
+        }
+        if spotifyRotaryFeedbackSession?.slot == slot {
+            uploadSpotifyRotaryFeedbackArtwork(for: slot)
             return
         }
         let profileID = profile.id
@@ -1086,6 +1347,7 @@ final class AppModel: ObservableObject {
             let id = "key\(key)"
             guard let slot = radarSlot(for: id) else { continue }
             if systemVolumeFeedbackSession?.slot == slot { continue }
+            if spotifyRotaryFeedbackSession?.slot == slot { continue }
             if radarBenchmarkRunning && radarBenchmarkSlot == slot { continue }
             if frame.isEmpty {
                 guard displayedRadarFrames.removeValue(forKey: slot) != nil else { continue }
@@ -1115,6 +1377,7 @@ final class AppModel: ObservableObject {
             let id = "key\(key)"
             let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
             if systemVolumeFeedbackSession?.slot == slot { continue }
+            if spotifyRotaryFeedbackSession?.slot == slot { continue }
             let control = profile.control(id, pageID: pageID)
             guard let sourceKey = liveTileSourceKey(for: control) else { continue }
             let state = liveTileStates[sourceKey] ?? .unavailable
@@ -1242,29 +1505,35 @@ final class AppModel: ObservableObject {
         systemVolumeFeedbackState = .unavailable
         if restoreUnderlying, let previous {
             restoreUnderlyingArtwork(for: previous.slot)
-        } else if !restoreUnderlying {
-            deferredSystemVolumeFeedbackRestore = nil
+        } else if let previous {
+            deferredTransientArtworkRestores.remove(previous.slot)
         }
     }
 
-    private func reconcileSystemVolumeFeedbackAfterPageSync(
+    private func reconcileTransientArtworkAfterPageSync(
         profileID: String,
         pageID: String,
-        includedSlot: LCDArtworkSlot?
+        includedSlots: [LCDArtworkSlot]
     ) {
         if let session = systemVolumeFeedbackSession,
            session.slot.profileID == profileID,
            session.slot.pageID == pageID {
             uploadSystemVolumeFeedbackArtwork(for: session.slot)
-            return
         }
-
-        let slotToRestore = includedSlot ?? deferredSystemVolumeFeedbackRestore
-        guard let slotToRestore,
-              slotToRestore.profileID == profileID,
-              slotToRestore.pageID == pageID else { return }
-        deferredSystemVolumeFeedbackRestore = nil
-        restoreUnderlyingArtwork(for: slotToRestore)
+        if let session = spotifyRotaryFeedbackSession,
+           session.slot.profileID == profileID,
+           session.slot.pageID == pageID {
+            uploadSpotifyRotaryFeedbackArtwork(for: session.slot)
+        }
+        let deferred = deferredTransientArtworkRestores.filter {
+            $0.profileID == profileID && $0.pageID == pageID
+        }
+        let slotsToReconcile = Set(includedSlots.filter {
+            $0.profileID == profileID && $0.pageID == pageID
+        }).union(deferred)
+        for slot in slotsToReconcile {
+            restoreUnderlyingArtwork(for: slot)
+        }
     }
 
     private func restoreUnderlyingArtwork(for slot: LCDArtworkSlot) {
@@ -1272,12 +1541,23 @@ final class AppModel: ObservableObject {
               profile.activePageID == slot.pageID,
               let key = Int(slot.keyID.dropFirst(3)),
               (1...6).contains(key) else {
-            if deferredSystemVolumeFeedbackRestore == slot { deferredSystemVolumeFeedbackRestore = nil }
+            deferredTransientArtworkRestores.remove(slot)
             return
         }
         guard device.isConnected else { return }
         guard pageTransitions.isReady(for: slot) else {
-            deferredSystemVolumeFeedbackRestore = slot
+            deferredTransientArtworkRestores.insert(slot)
+            return
+        }
+
+        if systemVolumeFeedbackSession?.slot == slot {
+            deferredTransientArtworkRestores.remove(slot)
+            uploadSystemVolumeFeedbackArtwork(for: slot)
+            return
+        }
+        if spotifyRotaryFeedbackSession?.slot == slot {
+            deferredTransientArtworkRestores.remove(slot)
+            uploadSpotifyRotaryFeedbackArtwork(for: slot)
             return
         }
 
@@ -1301,7 +1581,7 @@ final class AppModel: ObservableObject {
                 sourceKind: presentation.sourceKind,
                 updatesStatus: false
             )
-            deferredSystemVolumeFeedbackRestore = nil
+            deferredTransientArtworkRestores.remove(slot)
             return
         }
 
@@ -1310,7 +1590,7 @@ final class AppModel: ObservableObject {
             displayedLiveTileArtwork.removeValue(forKey: slot)
             displayedRadarFrames[slot] = currentRadarFrame
             _ = device.uploadArtwork(bitmap, to: key, sourceKind: .agentRadar, updatesStatus: false)
-            deferredSystemVolumeFeedbackRestore = nil
+            deferredTransientArtworkRestores.remove(slot)
             return
         }
 
@@ -1318,7 +1598,7 @@ final class AppModel: ObservableObject {
         displayedRadarFrames.removeValue(forKey: slot)
         if let bitmap = baseArtwork(for: key, pageID: slot.pageID) ?? KeyArtRenderer.makeBlankBitmap() {
             _ = device.uploadArtwork(bitmap, to: key, sourceKind: .configured, updatesStatus: false)
-            deferredSystemVolumeFeedbackRestore = nil
+            deferredTransientArtworkRestores.remove(slot)
         }
     }
 

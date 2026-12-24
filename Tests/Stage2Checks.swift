@@ -131,6 +131,7 @@ struct Stage2Checks {
         }
         testSystemVolumeControlMath()
         testSystemVolumeFeedback()
+        testSpotifyRotaryFeedback()
         testPageTransitionSafety()
         testBlankLCDArtwork()
         testLiveTileFormattingAndState()
@@ -145,6 +146,7 @@ struct Stage2Checks {
         testCustomLiveTileCancellationStopsDescendants()
         testLocalLiveTileExamples()
         testLiveTileGlobalConcurrencyBound()
+        testLiveTileImmediateRefreshCompletion()
         testLiveTileRuntimeOverhead()
         testLiveTileTimezoneRollover()
         testTokscaleDailyAggregation()
@@ -849,6 +851,64 @@ struct Stage2Checks {
         let readDuration = Double(DispatchTime.now().uptimeNanoseconds - readStartedAt) / 1_000_000
         print(String(format: "Core Audio volume reads: 100 in %.3f ms", readDuration))
         print("System volume read available: \(actualState.volumePercent != nil) · mute state available: \(actualState.isMuted != nil)")
+    }
+
+    @MainActor
+    private static func testSpotifyRotaryFeedback() {
+        let defaults = SpotifyRotaryFeedbackConfiguration()
+        expect(defaults.isEnabled, "Spotify rotary artwork feedback defaults to enabled")
+        expect(defaults.targetKey == 5, "Spotify rotary artwork feedback defaults to LCD Key 5")
+        expect(defaults.durationSeconds == 5, "Spotify rotary artwork feedback defaults to five seconds")
+        expect(SpotifyRotaryFeedbackConfiguration(targetKey: 9).targetKey == 6, "Spotify feedback target clamps to a real LCD key")
+        expect(SpotifyRotaryFeedbackConfiguration(durationSeconds: 0).durationSeconds == 1, "Spotify feedback duration clamps to at least one second")
+        expect(SpotifyRotaryFeedbackConfiguration(durationSeconds: 60).durationSeconds == 30, "Spotify feedback duration has a bounded maximum")
+
+        let configured = SpotifyRotaryFeedbackConfiguration(isEnabled: false, targetKey: 2, durationSeconds: 9)
+        var profile = PadProfile.starter()
+        profile.spotifyRotaryFeedback = configured
+        let restoredProfile = try? JSONDecoder().decode(PadProfile.self, from: JSONEncoder().encode(profile))
+        expect(restoredProfile?.spotifyRotaryFeedback == configured, "Spotify feedback enable state, target, and duration persist in a profile round trip")
+
+        let next = ControlProfile(id: "knob1CW", action: .systemMediaKey, systemMediaKey: .nextTrack)
+        let previous = ControlProfile(id: "knob1CCW", action: .systemMediaKey, systemMediaKey: .previousTrack)
+        expect(PadProfile.spotifyRotaryFeedbackAction(for: "knob1CW", control: next) == .nextTrack, "Knob 1 clockwise next-track action enables Spotify artwork feedback")
+        expect(PadProfile.spotifyRotaryFeedbackAction(for: "knob1CCW", control: previous) == .previousTrack, "Knob 1 counterclockwise previous-track action enables Spotify artwork feedback")
+        expect(PadProfile.spotifyRotaryFeedbackAction(for: "knob1CW", control: previous) == nil, "Knob 1 clockwise previous-track action does not trigger feedback")
+        expect(PadProfile.spotifyRotaryFeedbackAction(for: "knob1CCW", control: next) == nil, "Knob 1 counterclockwise next-track action does not trigger feedback")
+        expect(PadProfile.spotifyRotaryFeedbackAction(for: "knob1Press", control: ControlProfile(id: "knob1Press", action: .systemMediaKey, systemMediaKey: .playPause)) == nil, "Knob 1 play-pause does not trigger artwork feedback")
+        expect(PadProfile.spotifyRotaryFeedbackAction(for: "knob2CW", control: ControlProfile(id: "knob2CW", action: .systemMediaKey, systemMediaKey: .nextTrack)) == nil, "other knobs do not trigger Spotify artwork feedback")
+
+        let slot = LCDArtworkSlot(profileID: "Work", pageID: "page1", keyID: "key5")
+        let original = SpotifyNowPlayingSnapshot(
+            state: .playing,
+            trackID: "spotify:track:first",
+            title: "First",
+            artist: "Artist",
+            album: "Album",
+            artworkURL: "https://scdn.co/first.jpg",
+            artworkData: Data([1])
+        )
+        let resulting = SpotifyNowPlayingSnapshot(
+            state: .paused,
+            trackID: "spotify:track:second",
+            title: "Second",
+            artist: "Artist",
+            album: "Album",
+            artworkURL: "https://scdn.co/second.jpg",
+            artworkData: Data([2])
+        )
+        var session = SpotifyRotaryFeedbackSession(
+            slot: slot,
+            generation: 1,
+            snapshot: original,
+            durationSeconds: 5,
+            confirmedAtUptime: 10
+        )
+        expect(session.expiresAtUptime == 15, "Spotify artwork feedback starts its five-second timer after track confirmation")
+        session.recordConfirmedTrack(resulting, durationSeconds: 5, at: 12)
+        expect(session.snapshot.trackID == resulting.trackID && session.expiresAtUptime == 17, "confirmed rapid track changes replace artwork and reset the timer")
+        expect(!session.hasExpired(at: 16.99) && session.hasExpired(at: 17), "Spotify artwork feedback expires at the reset deadline")
+        expect(session.slot == slot, "Spotify artwork feedback stays on its configured active-page key")
     }
 
     private static func testPageTransitionSafety() {
@@ -1770,6 +1830,19 @@ struct Stage2Checks {
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         monitor.setEnabled(false)
         expect(source.callCount >= 1 && source.maximumConcurrentCalls == 1, "Live Tile refreshes never overlap across disable and re-enable")
+    }
+
+    @MainActor
+    private static func testLiveTileImmediateRefreshCompletion() {
+        let source = LiveTileConcurrencyProbe()
+        let monitor = LiveTileMonitor(source: source, interval: 60)
+        var refreshedValue: String?
+        monitor.setEnabled(true)
+        monitor.requestImmediateRefresh { payload in refreshedValue = payload?.value }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        monitor.setEnabled(false)
+        expect(refreshedValue == "1", "an immediate Live Tile refresh returns its fresh payload without waiting for the regular interval")
+        expect(source.maximumConcurrentCalls == 1, "an immediate refresh cancels stale work without overlapping provider calls")
     }
 
     private static func testTokensTodayArtworkStateAndBlackBackground() {

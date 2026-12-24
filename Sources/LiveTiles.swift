@@ -145,7 +145,7 @@ final class LiveTileMonitor {
     private var isRefreshing = false
     private var cancellationToken: LiveTileCancellationToken?
     private var generation: UInt64 = 0
-    private var immediateRefreshPending = false
+    private var immediateRefreshCompletions: [(LiveTilePayload?) -> Void] = []
 
     private(set) var state = LiveTileState.unavailable
     private(set) var isEnabled = false
@@ -165,6 +165,9 @@ final class LiveTileMonitor {
         refreshLoop = nil
         if !enabled {
             cancellationToken?.cancel()
+            let completions = immediateRefreshCompletions
+            immediateRefreshCompletions.removeAll()
+            completions.forEach { $0(nil) }
             return
         }
 
@@ -176,13 +179,21 @@ final class LiveTileMonitor {
         startRefreshLoop(generation: activeGeneration)
     }
 
-    func requestImmediateRefresh() {
-        guard isEnabled, !immediateRefreshPending else { return }
-        immediateRefreshPending = true
+    func requestImmediateRefresh(completion: ((LiveTilePayload?) -> Void)? = nil) {
+        guard isEnabled else {
+            completion?(nil)
+            return
+        }
+        if let completion { immediateRefreshCompletions = [completion] }
         generation &+= 1
+        cancellationToken?.cancel()
         refreshLoop?.cancel()
         let activeGeneration = generation
         startRefreshLoop(generation: activeGeneration)
+    }
+
+    func cancelPendingImmediateRefreshCompletions() {
+        immediateRefreshCompletions.removeAll()
     }
 
     private func startRefreshLoop(generation activeGeneration: UInt64) {
@@ -224,19 +235,23 @@ final class LiveTileMonitor {
         }.value
         if cancellationToken === token { cancellationToken = nil }
         isRefreshing = false
-        immediateRefreshPending = false
 
         guard isEnabled, generation == requestedGeneration else { return true }
         let previousState = state
+        var refreshedPayload: LiveTilePayload?
         switch result {
         case .success(let payload):
             state.accept(payload)
+            refreshedPayload = payload
         case .failure(let error as LiveTileExecutionError) where error == .alreadyRunning:
             return false
         case .failure:
             state.markCollectionFailed()
         }
         if state != previousState { onStateChange?(state) }
+        let completions = immediateRefreshCompletions
+        immediateRefreshCompletions.removeAll()
+        completions.forEach { $0(refreshedPayload) }
         return true
     }
 }

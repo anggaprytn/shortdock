@@ -405,9 +405,11 @@ struct PadProfile: Codable, Equatable, Identifiable {
     var activePageID: String
     var rotaryPresets: [String: RotaryPreset]
     var systemVolumeFeedback: SystemVolumeFeedbackConfiguration
+    var spotifyRotaryFeedback: SpotifyRotaryFeedbackConfiguration
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, name, brightness, controls, pages, activePageID, rotaryPresets, systemVolumeFeedback
+        case schemaVersion, name, brightness, controls, pages, activePageID, rotaryPresets
+        case systemVolumeFeedback, spotifyRotaryFeedback
     }
 
     var id: String { name }
@@ -421,7 +423,8 @@ struct PadProfile: Codable, Equatable, Identifiable {
         pages: [PadPage]? = nil,
         activePageID: String? = nil,
         rotaryPresets: [String: RotaryPreset] = [:],
-        systemVolumeFeedback: SystemVolumeFeedbackConfiguration = SystemVolumeFeedbackConfiguration()
+        systemVolumeFeedback: SystemVolumeFeedbackConfiguration = SystemVolumeFeedbackConfiguration(),
+        spotifyRotaryFeedback: SpotifyRotaryFeedbackConfiguration = SpotifyRotaryFeedbackConfiguration()
     ) {
         self.name = name
         self.brightness = brightness
@@ -450,6 +453,7 @@ struct PadProfile: Codable, Equatable, Identifiable {
             return (key, rotaryPresets[key] ?? .custom)
         })
         self.systemVolumeFeedback = systemVolumeFeedback
+        self.spotifyRotaryFeedback = spotifyRotaryFeedback
 
         if let activePageID, let oldIndex = sourcePages.firstIndex(where: { $0.id == activePageID }), oldIndex < 3 {
             self.activePageID = self.pages[oldIndex].id
@@ -480,6 +484,10 @@ struct PadProfile: Codable, Equatable, Identifiable {
             SystemVolumeFeedbackConfiguration.self,
             forKey: .systemVolumeFeedback
         ) ?? SystemVolumeFeedbackConfiguration()
+        let spotifyRotaryFeedback = try values.decodeIfPresent(
+            SpotifyRotaryFeedbackConfiguration.self,
+            forKey: .spotifyRotaryFeedback
+        ) ?? SpotifyRotaryFeedbackConfiguration()
         self.init(
             name: name,
             brightness: brightness,
@@ -487,7 +495,8 @@ struct PadProfile: Codable, Equatable, Identifiable {
             pages: pages,
             activePageID: activePageID,
             rotaryPresets: rotaryPresets,
-            systemVolumeFeedback: systemVolumeFeedback
+            systemVolumeFeedback: systemVolumeFeedback,
+            spotifyRotaryFeedback: spotifyRotaryFeedback
         )
     }
 
@@ -544,6 +553,9 @@ struct PadProfile: Codable, Equatable, Identifiable {
         try values.encode(rotaryPresets, forKey: .rotaryPresets)
         if systemVolumeFeedback != SystemVolumeFeedbackConfiguration() {
             try values.encode(systemVolumeFeedback, forKey: .systemVolumeFeedback)
+        }
+        if spotifyRotaryFeedback != SpotifyRotaryFeedbackConfiguration() {
+            try values.encode(spotifyRotaryFeedback, forKey: .spotifyRotaryFeedback)
         }
     }
 
@@ -679,6 +691,19 @@ struct PadProfile: Codable, Equatable, Identifiable {
               let number = Int(id.dropFirst(4).prefix(while: \.isNumber)),
               (1...3).contains(number) else { return nil }
         return number
+    }
+
+    static func spotifyRotaryFeedbackAction(
+        for controlID: String,
+        control: ControlProfile
+    ) -> SystemMediaKeyAction? {
+        guard control.action == .systemMediaKey else { return nil }
+        switch (controlID, control.systemMediaKey) {
+        case ("knob1CW", .nextTrack), ("knob1CCW", .previousTrack):
+            return control.systemMediaKey
+        default:
+            return nil
+        }
     }
 
     private static func rotaryPresetKey(for knob: Int) -> String { "knob\(knob)" }

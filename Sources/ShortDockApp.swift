@@ -427,6 +427,9 @@ struct MainView: View {
 
             if let knob = selectedKnobNumber {
                 rotaryPresetEditor(for: knob)
+                if knob == 1 {
+                    spotifyRotaryFeedbackEditor
+                }
                 if model.profile.controls.values.contains(where: { $0.action == .systemMediaKey && $0.systemMediaKey.isVolumeAction }) {
                     systemVolumeFeedbackEditor
                 }
@@ -505,6 +508,49 @@ struct MainView: View {
             }
             .disabled(!model.profile.systemVolumeFeedback.isEnabled)
             .accessibilityHint("Temporarily displays the actual system volume on this key.")
+        }
+    }
+
+    private var spotifyRotaryFeedbackEditor: some View {
+        inspectorSection(title: "Spotify track feedback") {
+            Toggle("Show track artwork", isOn: Binding(
+                get: { model.profile.spotifyRotaryFeedback.isEnabled },
+                set: { enabled in
+                    var configuration = model.profile.spotifyRotaryFeedback
+                    configuration.isEnabled = enabled
+                    model.setSpotifyRotaryFeedback(configuration)
+                }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Picker("Display on", selection: Binding(
+                get: { model.profile.spotifyRotaryFeedback.targetKey },
+                set: { key in
+                    var configuration = model.profile.spotifyRotaryFeedback
+                    configuration.targetKey = key
+                    model.setSpotifyRotaryFeedback(configuration)
+                }
+            )) {
+                ForEach(1...6, id: \.self) { key in
+                    Text("LCD Key \(key)").tag(key)
+                }
+            }
+            .disabled(!model.profile.spotifyRotaryFeedback.isEnabled)
+
+            Stepper(value: Binding(
+                get: { model.profile.spotifyRotaryFeedback.durationSeconds },
+                set: { seconds in
+                    var configuration = model.profile.spotifyRotaryFeedback
+                    configuration.durationSeconds = seconds
+                    model.setSpotifyRotaryFeedback(configuration)
+                }
+            ), in: SpotifyRotaryFeedbackConfiguration.allowedDurationSeconds) {
+                Text("Duration · \(model.profile.spotifyRotaryFeedback.durationSeconds) seconds")
+                    .font(.caption)
+            }
+            .disabled(!model.profile.spotifyRotaryFeedback.isEnabled)
+            .accessibilityHint("Shows confirmed next or previous track artwork for this many seconds.")
         }
     }
 
