@@ -471,6 +471,9 @@ struct NetworkLiveTileDataSource: LiveTileDataSource {
 
 struct NetworkLiveTileArtworkRenderer: LiveTileRenderer {
     private let side: CGFloat = 64
+    private let outerPadding: CGFloat = 6
+    private let indicatorColumnWidth: CGFloat = 13
+    private let indicatorGap: CGFloat = 3
 
     func render(_ state: LiveTileState) -> NSBitmapImageRep? {
         let pixelSide = Int(side)
@@ -500,33 +503,43 @@ struct NetworkLiveTileArtworkRenderer: LiveTileRenderer {
         let latency = Self.latencyText(metrics)
         let neutralColor = NSColor(calibratedWhite: isStale ? 0.52 : 0.96, alpha: 1)
         let unavailableColor = NSColor(calibratedWhite: 0.50, alpha: 1)
+        let valueRightEdge = side - outerPadding
+        let valueMaximumWidth = side - (outerPadding * 2) - indicatorColumnWidth - indicatorGap
+        let rowCenters = (0..<3).map { side * CGFloat(3 - $0) / 4 }
+        let rowYs = rowCenters.map { $0 - 5 }
 
         drawRow(
-            label: "UP",
             arrow: "↑",
             arrowColor: NSColor(calibratedRed: 0.96, green: 0.24, blue: 0.25, alpha: 1),
             value: upload,
             valueColor: isDisconnected || metrics?.uploadBytesPerSecond == nil ? unavailableColor : neutralColor,
-            y: 42,
+            arrowX: outerPadding,
+            arrowY: rowYs[0] - 1,
+            valueRightEdge: valueRightEdge,
+            valueMaximumWidth: valueMaximumWidth,
+            valueY: rowYs[0] - 0.5,
             in: graphics
         )
         drawRow(
-            label: "DN",
             arrow: "↓",
             arrowColor: NSColor(calibratedRed: 0.28, green: 0.55, blue: 1.00, alpha: 1),
             value: download,
             valueColor: isDisconnected || metrics?.downloadBytesPerSecond == nil ? unavailableColor : neutralColor,
-            y: 25,
+            arrowX: outerPadding,
+            arrowY: rowYs[1] - 1,
+            valueRightEdge: valueRightEdge,
+            valueMaximumWidth: valueMaximumWidth,
+            valueY: rowYs[1] - 0.5,
             in: graphics
         )
 
-        let labelColor = NSColor(calibratedWhite: isStale ? 0.40 : 0.58, alpha: 1)
-        drawText("RTT", x: 3, y: 8, size: 7.5, color: labelColor, weight: .medium, in: graphics)
+        let labelColor = NSColor(calibratedWhite: isStale ? 0.40 : 0.70, alpha: 1)
+        drawText("RTT", x: outerPadding, y: rowYs[2], size: 8.5, color: labelColor, weight: .medium, in: graphics)
         drawRightAligned(
             latency,
-            rightEdge: side - 3,
-            y: 7,
-            maximumWidth: side - 30,
+            rightEdge: valueRightEdge,
+            y: rowYs[2] - 0.5,
+            maximumWidth: valueMaximumWidth,
             size: 9.5,
             color: Self.latencyColor(metrics, stale: isStale),
             weight: .semibold,
@@ -538,18 +551,34 @@ struct NetworkLiveTileArtworkRenderer: LiveTileRenderer {
     }
 
     static func formatThroughput(_ bytesPerSecond: UInt64) -> String {
-        if bytesPerSecond == 0 { return "0 B/s" }
-        let units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"]
+        let units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s", "PB/s", "EB/s"]
+        if bytesPerSecond < 1_000 { return "\(bytesPerSecond)B/s" }
         var value = Double(bytesPerSecond)
         var unitIndex = 0
-        while value >= 1_000, unitIndex < units.count - 1 {
-            value /= 1_000
-            unitIndex += 1
+        while true {
+            if value >= 1_000, unitIndex < units.count - 1 {
+                value /= 1_000
+                unitIndex += 1
+                continue
+            }
+
+            if value < 10 {
+                let roundedValue = (value * 10).rounded(.toNearestOrAwayFromZero) / 10
+                if roundedValue < 10 {
+                    let number = String(format: "%.1f", roundedValue)
+                    return "\(number)\(units[unitIndex])"
+                }
+                value = roundedValue
+            }
+
+            let roundedValue = value.rounded(.toNearestOrAwayFromZero)
+            if roundedValue >= 1_000, unitIndex < units.count - 1 {
+                value /= 1_000
+                unitIndex += 1
+                continue
+            }
+            return "\(Int(roundedValue))\(units[unitIndex])"
         }
-        if unitIndex == 0 { return "\(bytesPerSecond) B/s" }
-        let roundedValue = (value * 10).rounded(.toNearestOrAwayFromZero) / 10
-        let number = value >= 100 ? String(format: "%.0f", value) : String(format: "%.1f", roundedValue)
-        return "\(number) \(units[unitIndex])"
     }
 
     private static func latencyText(_ metrics: NetworkLiveMetrics?) -> String {
@@ -575,17 +604,28 @@ struct NetworkLiveTileArtworkRenderer: LiveTileRenderer {
     }
 
     private func drawRow(
-        label: String,
         arrow: String,
         arrowColor: NSColor,
         value: String,
         valueColor: NSColor,
-        y: CGFloat,
+        arrowX: CGFloat,
+        arrowY: CGFloat,
+        valueRightEdge: CGFloat,
+        valueMaximumWidth: CGFloat,
+        valueY: CGFloat,
         in graphics: NSGraphicsContext
     ) {
-        drawText(label, x: 3, y: y + 3, size: 7.2, color: NSColor(calibratedWhite: 0.58, alpha: 1), weight: .medium, in: graphics)
-        drawText(arrow, x: 16, y: y, size: 14, color: arrowColor, weight: .bold, in: graphics)
-        drawRightAligned(value, rightEdge: side - 3, y: y + 2, maximumWidth: side - 28, size: 9, color: valueColor, weight: .semibold, in: graphics)
+        drawText(arrow, x: arrowX, y: arrowY, size: 13, color: arrowColor, weight: .bold, in: graphics)
+        drawRightAligned(
+            value,
+            rightEdge: valueRightEdge,
+            y: valueY,
+            maximumWidth: valueMaximumWidth,
+            size: 9.5,
+            color: valueColor,
+            weight: .semibold,
+            in: graphics
+        )
     }
 
     private func drawRightAligned(

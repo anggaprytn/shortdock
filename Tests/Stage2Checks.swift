@@ -976,11 +976,11 @@ struct Stage2Checks {
         ])
         expect(disconnectedInterfaces.isEmpty, "down and loopback interfaces are excluded from network throughput")
 
-        expect(NetworkLiveTileArtworkRenderer.formatThroughput(0) == "0 B/s", "zero throughput remains a measured zero")
-        expect(NetworkLiveTileArtworkRenderer.formatThroughput(999) == "999 B/s", "sub-kilobyte throughput uses bytes per second")
-        expect(NetworkLiveTileArtworkRenderer.formatThroughput(1_000) == "1.0 KB/s", "kilobyte throughput uses decimal units")
-        expect(NetworkLiveTileArtworkRenderer.formatThroughput(1_250_000) == "1.3 MB/s", "megabyte throughput rounds to a glanceable tenth")
-        expect(NetworkLiveTileArtworkRenderer.formatThroughput(2_000_000_000) == "2.0 GB/s", "gigabyte throughput scales to the appropriate unit")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(0) == "0B/s", "zero throughput remains a measured zero")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(999) == "999B/s", "sub-kilobyte throughput uses compact bytes per second")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(1_000) == "1.0KB/s", "kilobyte throughput uses adaptive decimal precision")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(1_250_000) == "1.3MB/s", "megabyte throughput rounds to a glanceable tenth")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(2_000_000_000) == "2.0GB/s", "gigabyte throughput scales to compact units")
     }
 
     private static func testNetworkSamplingCadenceTimeoutAndReconnect() {
@@ -1065,7 +1065,94 @@ struct Stage2Checks {
         expect(containsRedPixel(fresh, yRange: 6..<26), "upload row includes a red upward arrow")
         expect(containsBluePixel(fresh, yRange: 21..<41), "download row includes a blue downward arrow")
         expect(containsGreenPixel(fresh, yRange: 46..<62), "low RTT uses a semantic green latency color")
+        if let uploadArrow = pixelXBounds(in: fresh, yRange: 6..<26, matching: Self.isRedPixel),
+           let uploadValue = pixelXBounds(in: fresh, yRange: 6..<26, matching: Self.isBrightNeutralPixel) {
+            expect(uploadArrow.upperBound < uploadValue.lowerBound, "upload value stays clear of its arrow")
+        } else {
+            expect(false, "upload arrow and value have measurable pixel bounds")
+        }
+        if let downloadArrow = pixelXBounds(in: fresh, yRange: 21..<41, matching: Self.isBluePixel),
+           let downloadValue = pixelXBounds(in: fresh, yRange: 21..<41, matching: Self.isBrightNeutralPixel) {
+            expect(downloadArrow.upperBound < downloadValue.lowerBound, "download value stays clear of its arrow")
+        } else {
+            expect(false, "download arrow and value have measurable pixel bounds")
+        }
+        expect(!hasInk(fresh, inX: 0..<6) && !hasInk(fresh, inX: 58..<64), "Network artwork keeps six black pixels of outer horizontal padding")
         expect(UniversalLiveTileRenderer.fingerprint(of: renderer.render(state)!) == freshFingerprint, "unchanged Network values keep the same artwork fingerprint")
+
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(0) == "0B/s", "zero throughput uses compact bytes per second")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(999) == "999B/s", "sub-kilobyte throughput stays compact")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(1_000) == "1.0KB/s", "small kilobyte values keep one decimal place")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(16_300) == "16KB/s", "larger kilobyte values drop excess precision")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(99_900) == "100KB/s", "adaptive precision stays compact near the unit boundary")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(999_999) == "1.0MB/s", "rounded unit boundaries promote cleanly")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(1_250_000) == "1.3MB/s", "megabyte throughput rounds to a tenth")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(2_000_000_000) == "2.0GB/s", "gigabyte throughput uses compact units")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(UInt64.max) == "18EB/s", "maximum counters retain a bounded display width")
+
+        func networkState(
+            upload: UInt64,
+            download: UInt64,
+            latency: Int
+        ) -> LiveTileState {
+            var fixture = LiveTileState.unavailable
+            fixture.accept(LiveTilePayload(value: "network", label: "network", network: NetworkLiveMetrics(
+                uploadBytesPerSecond: upload,
+                downloadBytesPerSecond: download,
+                latencyMilliseconds: latency,
+                connection: .connected,
+                latencyFreshness: .current
+            )))
+            return fixture
+        }
+        let artworkFixtures: [(String, LiveTileState)] = [
+            ("zero", networkState(upload: 0, download: 0, latency: 38)),
+            ("low", networkState(upload: 52, download: 16_300, latency: 54)),
+            ("high", networkState(upload: 86_600_000, download: UInt64.max, latency: 148)),
+            ("unavailable", .unavailable),
+        ]
+        var reviewOutputURL: URL?
+        if let outputDirectory = ProcessInfo.processInfo.environment["SHORTDOCK_NETWORK_ARTWORK_OUTPUT"] {
+            let outputURL = URL(fileURLWithPath: outputDirectory, isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
+                reviewOutputURL = outputURL
+            } catch {
+                expect(false, "create Network artwork review folder: \(error.localizedDescription)")
+            }
+        }
+        let arrowRows: [(Range<Int>, (NSColor) -> Bool)] = [
+            (6..<26, Self.isRedPixel),
+            (21..<41, Self.isBluePixel),
+        ]
+        for (name, fixture) in artworkFixtures {
+            guard let bitmap = renderer.render(fixture), bitmap.pixelsWide == 64, bitmap.pixelsHigh == 64 else {
+                expect(false, "render the \(name) Network artwork fixture at 64 × 64")
+                continue
+            }
+            if name == "low" {
+                expect(containsChromaticPixel(bitmap, yRange: 46..<62), "mid-range RTT keeps its amber semantic color")
+            } else if name == "high" {
+                expect(containsRedPixel(bitmap, yRange: 46..<62), "high RTT keeps its red semantic color")
+            }
+            expect(!hasInk(bitmap, inX: 0..<6) && !hasInk(bitmap, inX: 58..<64), "\(name) artwork keeps six black pixels of outer horizontal padding")
+            for (row, arrowMatches) in arrowRows {
+                if let arrowBounds = pixelXBounds(in: bitmap, yRange: row, matching: arrowMatches),
+                   let valueBounds = pixelXBounds(in: bitmap, yRange: row, matching: Self.isBrightNeutralPixel) {
+                    expect(arrowBounds.upperBound < valueBounds.lowerBound, "\(name) value stays clear of its arrow")
+                } else {
+                    expect(false, "\(name) arrow and value have measurable pixel bounds")
+                }
+            }
+            if let reviewOutputURL,
+               let png = bitmap.representation(using: .png, properties: [:]) {
+                do {
+                    try png.write(to: reviewOutputURL.appendingPathComponent("network-\(name).png"), options: .atomic)
+                } catch {
+                    expect(false, "write \(name) Network artwork PNG: \(error.localizedDescription)")
+                }
+            }
+        }
 
         let stableSampler = NetworkLiveTileSampler(
             interfaceSnapshotProvider: { [NetworkInterfaceByteCounters(name: "en0", receivedBytes: 50_000, transmittedBytes: 40_000)] },
@@ -1123,6 +1210,55 @@ struct Stage2Checks {
         guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
         return TimeInterval(usage.ru_utime.tv_sec) + TimeInterval(usage.ru_utime.tv_usec) / 1_000_000
             + TimeInterval(usage.ru_stime.tv_sec) + TimeInterval(usage.ru_stime.tv_usec) / 1_000_000
+    }
+
+    private static func pixelXBounds(
+        in bitmap: NSBitmapImageRep,
+        yRange: Range<Int>,
+        matching predicate: (NSColor) -> Bool
+    ) -> ClosedRange<Int>? {
+        var minimumX: Int?
+        var maximumX: Int?
+        for y in yRange {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                      predicate(color) else { continue }
+                minimumX = min(minimumX ?? x, x)
+                maximumX = max(maximumX ?? x, x)
+            }
+        }
+        guard let minimumX, let maximumX else { return nil }
+        return minimumX...maximumX
+    }
+
+    private static func hasInk(_ bitmap: NSBitmapImageRep, inX xRange: Range<Int>) -> Bool {
+        for x in xRange {
+            for y in 0..<bitmap.pixelsHigh {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if color.redComponent > 0.02 || color.greenComponent > 0.02 || color.blueComponent > 0.02 { return true }
+            }
+        }
+        return false
+    }
+
+    private static func isRedPixel(_ color: NSColor) -> Bool {
+        color.redComponent > 0.35
+            && color.redComponent > color.greenComponent * 1.45
+            && color.redComponent > color.blueComponent * 1.45
+    }
+
+    private static func isBluePixel(_ color: NSColor) -> Bool {
+        color.blueComponent > 0.35
+            && color.blueComponent > color.redComponent * 1.35
+            && color.blueComponent > color.greenComponent * 1.15
+    }
+
+    private static func isBrightNeutralPixel(_ color: NSColor) -> Bool {
+        color.redComponent > 0.35
+            && color.greenComponent > 0.35
+            && color.blueComponent > 0.35
+            && abs(color.redComponent - color.greenComponent) < 0.10
+            && abs(color.greenComponent - color.blueComponent) < 0.10
     }
 
     private static func containsRedPixel(_ bitmap: NSBitmapImageRep, yRange: Range<Int>) -> Bool {
