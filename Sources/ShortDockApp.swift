@@ -78,6 +78,8 @@ struct MainView: View {
     @State private var pendingArtworkSlot: LCDArtworkSlot?
     @State private var customLiveTileCommandDraft = ""
     @State private var customLiveTileDraftSlot = ""
+    @State private var networkProbeHostDraft = ""
+    @State private var networkProbeHostDraftSlot = ""
 
     init(model: AppModel, initialShellSettingsExpanded: Bool = false) {
         _model = ObservedObject(wrappedValue: model)
@@ -591,6 +593,8 @@ struct MainView: View {
                 tokensTodayDisplayEditor
             case .systemStats:
                 systemStatsDisplayEditor
+            case .network:
+                networkDisplayEditor
             case .customLiveTile:
                 customLiveTileEditor
             }
@@ -802,6 +806,39 @@ struct MainView: View {
         }
     }
 
+    private var networkDisplayEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("TCP RTT target")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                TextField("1.1.1.1", text: networkProbeHostBinding)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 190)
+                    .onSubmit(commitNetworkProbeHost)
+                Text(":443")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Button("Apply", action: commitNetworkProbeHost)
+                    .disabled(
+                        NetworkLiveTileConfiguration(probeHost: networkProbeHostBinding.wrappedValue).probeHost
+                            == selected.network.probeHost
+                    )
+            }
+
+            Text("Measures a TCP connection to this host about every 15 seconds. Upload and download use native macOS interface counters.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            liveTilePreviewRow(
+                image: model.liveTilePreview(for: selected),
+                summary: model.networkSourceSummary,
+                accessibilityLabel: "Network LCD preview"
+            )
+        }
+    }
+
     private var customLiveTileEditor: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Run a local command that prints one JSON object. Press action stays configured above.")
@@ -897,6 +934,28 @@ struct MainView: View {
                 customLiveTileCommandDraft = value
             }
         )
+    }
+
+    private var networkProbeHostBinding: Binding<String> {
+        let slot = "\(model.profile.id)|\(model.profile.activePageID)|\(model.selectedControlID)"
+        return Binding(
+            get: {
+                networkProbeHostDraftSlot == slot
+                    ? networkProbeHostDraft
+                    : selected.network.probeHost
+            },
+            set: { value in
+                networkProbeHostDraftSlot = slot
+                networkProbeHostDraft = value
+            }
+        )
+    }
+
+    private func commitNetworkProbeHost() {
+        let host = NetworkLiveTileConfiguration(probeHost: networkProbeHostBinding.wrappedValue).probeHost
+        networkProbeHostDraftSlot = "\(model.profile.id)|\(model.profile.activePageID)|\(model.selectedControlID)"
+        networkProbeHostDraft = host
+        model.updateControl(model.selectedControlID) { $0.network.setProbeHost(host) }
     }
 
     private var activePageNumber: Int {

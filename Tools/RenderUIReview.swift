@@ -136,6 +136,35 @@ struct RenderUIReview {
             to: output.appendingPathComponent("small-dark-system-stats.png")
         )
 
+        var networkProfile = profile
+        let networkConfiguration = NetworkLiveTileConfiguration(probeHost: "gateway.example")
+        networkProfile.setControl(ControlProfile(
+            id: "key1",
+            title: "Network",
+            action: .launchApp,
+            appPath: "/System/Applications/Utilities/Console.app",
+            display: .network,
+            network: networkConfiguration
+        ), pageID: "page1")
+        let networkModel = AppModel(previewProfile: networkProfile)
+        var networkState = LiveTileState.unavailable
+        networkState.accept(LiveTilePayload(value: "network", label: "network", network: NetworkLiveMetrics(
+            uploadBytesPerSecond: 12_400,
+            downloadBytesPerSecond: 2_450_000,
+            latencyMilliseconds: 38,
+            connection: .connected,
+            latencyFreshness: .current
+        )))
+        networkModel.setPreviewLiveTileState(networkState, for: .network(networkConfiguration))
+        networkModel.selectControl("key1")
+        try render(
+            MainView(model: networkModel),
+            width: 960,
+            height: 680,
+            appearance: .darkAqua,
+            to: output.appendingPathComponent("small-dark-network-live-tile.png")
+        )
+
         var pageTwoProfile = profile
         pageTwoProfile.activePageID = "page2"
         pageTwoProfile.pages[1].name = "Build"
@@ -151,7 +180,7 @@ struct RenderUIReview {
         try setAppearance("light")
         try render(ActivityView(model: model), width: 560, height: 500, appearance: .aqua, to: output.appendingPathComponent("activity-light-minimum.png"))
 
-        print("Rendered thirteen native SwiftUI review states across three window sizes and both appearances in \(output.path)")
+        print("Rendered fourteen native SwiftUI review states across three window sizes and both appearances in \(output.path)")
     }
 
     @MainActor

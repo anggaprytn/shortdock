@@ -30,6 +30,7 @@ final class AppModel: ObservableObject {
     private let herdrProvider = HerdrCoreProvider()
     private let liveTileRenderer = UniversalLiveTileRenderer()
     private let systemStatsRenderer = SystemStatsArtworkRenderer()
+    private let networkLiveTileRenderer = NetworkLiveTileArtworkRenderer()
     private let selectedProfileDefaultsKey = "ShortDock.selectedProfileName"
     private var herdrMonitoringStarted = false
     private var currentRadarFrame = AgentRadarFrame.empty
@@ -227,6 +228,8 @@ final class AppModel: ObservableObject {
             return .tokensToday
         case .systemStats:
             return .systemStats
+        case .network:
+            return .network(control.network)
         case .customLiveTile:
             return .custom(control.customLiveTile)
         case .staticArtwork, .agentRadar:
@@ -264,7 +267,8 @@ final class AppModel: ObservableObject {
         let displayChanged = previous.display != value.display
         let liveTileChanged = previous.customLiveTile != value.customLiveTile
         let systemStatsChanged = previous.systemStats != value.systemStats
-        if displayChanged || liveTileChanged || systemStatsChanged {
+        let networkChanged = previous.network != value.network
+        if displayChanged || liveTileChanged || systemStatsChanged || networkChanged {
             cancelCustomLiveTileTest()
             if value.display == .agentRadar { ensureAgentRadarMonitoringIfConfigured() }
             if let sourceKey = liveTileSourceKey(for: value) { refreshLiveTilePreview(for: sourceKey) }
@@ -1048,6 +1052,8 @@ final class AppModel: ObservableObject {
         let bitmap: NSBitmapImageRep?
         if key == .systemStats {
             bitmap = systemStatsRenderer.render(state, configuration: .defaults)
+        } else if case .network = key {
+            bitmap = networkLiveTileRenderer.render(state)
         } else {
             bitmap = liveTileRenderer.render(state)
         }
@@ -1067,6 +1073,9 @@ final class AppModel: ObservableObject {
     private func liveTileArtwork(_ state: LiveTileState, control: ControlProfile) -> NSBitmapImageRep? {
         if control.display == .systemStats {
             return systemStatsRenderer.render(state, configuration: control.systemStats)
+        }
+        if control.display == .network {
+            return networkLiveTileRenderer.render(state)
         }
         return liveTileRenderer.render(state)
     }
@@ -1115,6 +1124,25 @@ final class AppModel: ObservableObject {
             return "Stale · last samples retained"
         case .unavailable:
             return "Waiting for native macOS counters"
+        }
+    }
+
+    var networkSourceSummary: String {
+        let configuration = control(selectedControlID).network
+        let target = configuration.probeHost.isEmpty
+            ? "No RTT target configured"
+            : "TCP RTT target \(configuration.probeHost):\(NetworkLiveTileConfiguration.probePort)"
+        let state = liveTileStates[.network(configuration)] ?? .unavailable
+        switch state.freshness {
+        case .stale:
+            return "Stale · last network sample retained · \(target)"
+        case .unavailable:
+            return "Waiting for an active interface · \(target)"
+        case .fresh:
+            if state.payload?.network?.connection == .disconnected {
+                return "Disconnected · \(target)"
+            }
+            return "Native counters · 1 sec · RTT probe about every 15 sec · \(target)"
         }
     }
 

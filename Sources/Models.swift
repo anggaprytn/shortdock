@@ -79,6 +79,7 @@ enum DisplayKind: String, Codable, CaseIterable, Identifiable {
     case agentRadar
     case tokensToday
     case systemStats
+    case network
     case customLiveTile
 
     var id: String { rawValue }
@@ -89,8 +90,40 @@ enum DisplayKind: String, Codable, CaseIterable, Identifiable {
         case .agentRadar: return "Agent Radar"
         case .tokensToday: return "Tokens Today"
         case .systemStats: return "System Stats"
+        case .network: return "Network"
         case .customLiveTile: return "Custom Live Tile"
         }
+    }
+}
+
+struct NetworkLiveTileConfiguration: Codable, Equatable, Hashable {
+    static let defaultProbeHost = "1.1.1.1"
+    static let probePort = 443
+    static let maximumProbeHostCharacters = 253
+
+    var probeHost: String
+
+    static var defaults: NetworkLiveTileConfiguration { NetworkLiveTileConfiguration() }
+
+    init(probeHost: String = Self.defaultProbeHost) {
+        self.probeHost = Self.normalized(probeHost)
+    }
+
+    mutating func setProbeHost(_ host: String) {
+        probeHost = Self.normalized(host)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case probeHost
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(probeHost: (try? values.decode(String.self, forKey: .probeHost)) ?? Self.defaultProbeHost)
+    }
+
+    private static func normalized(_ host: String) -> String {
+        String(host.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maximumProbeHostCharacters))
     }
 }
 
@@ -223,11 +256,12 @@ struct ControlProfile: Codable, Equatable, Identifiable {
     var iconFilename: String? = nil
     var display: DisplayKind = .staticArtwork
     var systemStats = SystemStatsConfiguration.defaults
+    var network = NetworkLiveTileConfiguration.defaults
     var customLiveTile = CustomLiveTileConfiguration()
 
     private enum CodingKeys: String, CodingKey {
         case id, title, action, shortcut, appPath, shellCommand, shellTimeoutSeconds, systemMediaKey, iconFilename
-        case display, systemStats, customLiveTile
+        case display, systemStats, network, customLiveTile
         // Read-only aliases used by profiles saved before display selection was unified.
         case agentRadarEnabled, liveTile
     }
@@ -244,6 +278,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         iconFilename: String? = nil,
         display: DisplayKind = .staticArtwork,
         systemStats: SystemStatsConfiguration = .defaults,
+        network: NetworkLiveTileConfiguration = .defaults,
         customLiveTile: CustomLiveTileConfiguration = CustomLiveTileConfiguration()
     ) {
         self.id = id
@@ -257,6 +292,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         self.iconFilename = iconFilename
         self.display = display
         self.systemStats = systemStats
+        self.network = network
         self.customLiveTile = customLiveTile
     }
 
@@ -272,6 +308,8 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         systemMediaKey = try values.decodeIfPresent(SystemMediaKeyAction.self, forKey: .systemMediaKey) ?? .playPause
         iconFilename = try values.decodeIfPresent(String.self, forKey: .iconFilename)
         systemStats = (try? values.decode(SystemStatsConfiguration.self, forKey: .systemStats))
+            ?? .defaults
+        network = (try? values.decode(NetworkLiveTileConfiguration.self, forKey: .network))
             ?? .defaults
         customLiveTile = (try? values.decode(CustomLiveTileConfiguration.self, forKey: .customLiveTile))
             ?? CustomLiveTileConfiguration()
@@ -308,6 +346,9 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         try values.encode(display, forKey: .display)
         if systemStats != .defaults {
             try values.encode(systemStats, forKey: .systemStats)
+        }
+        if network != .defaults {
+            try values.encode(network, forKey: .network)
         }
         if customLiveTile != CustomLiveTileConfiguration() {
             try values.encode(customLiveTile, forKey: .customLiveTile)

@@ -11,13 +11,14 @@ ShortDock is a native macOS command deck for the Mirabox Stream Dock N3. Configu
 - Mirabox Stream Dock N3 (`VID:PID 6603:1003`) for hardware control
 - Tokscale CLI for the optional Tokens Today live tile
 
-ShortDock uses macOS AppKit, SwiftUI, and HID APIs. It has no bundled third-party runtime dependencies, background service, or network requirement. Tokens Today uses an already installed Tokscale CLI when that live tile is enabled.
+ShortDock uses macOS AppKit, SwiftUI, and HID APIs. It has no bundled third-party runtime dependencies or background service. Tokens Today uses an already installed Tokscale CLI when that live tile is enabled. The optional Network tile makes a short TCP connection to its configured RTT target about every 15 seconds while visible.
 
 ## Capabilities
 
 - Configure three pages of six LCD keys with custom actions, images, and text art.
 - Show local Tokscale daily token totals on a minimal Live Tile.
 - Show native CPU, RAM, and system volume utilization on a System Stats Live Tile.
+- Show upload, download, and TCP round-trip time on a Network Live Tile.
 - Turn a local JSON command into a custom Live Tile with a validated preview.
 - Map B7–B9 to their matching pages or keep their existing custom actions; rotary mappings stay global.
 - Set each knob to Spotify, System Volume, Workspace Navigation, or Custom, and apply the recommended three-knob setup in one click.
@@ -46,6 +47,12 @@ Choose **System Stats** in an LCD key's Display selector to show CPU, RAM, and S
 CPU and RAM use native Mach counters sampled every two seconds. CPU utilization is calculated from busy and total counter deltas. RAM utilization follows macOS memory accounting: it includes active, inactive, speculative, wired, and compressed pages, then subtracts purgeable and file-backed pages that macOS can reclaim. This utilization percentage is distinct from the system's memory-pressure level.
 
 SSD utilization is the percentage of total blocks unavailable to unprivileged processes on `/System/Volumes/Data`, the writable primary system data volume. The disk sample refreshes every 60 seconds. This reports volume capacity use, not SSD health or wear. Multiple System Stats keys share one native sampler, and sampling stops when no System Stats key is on the active page or the N3 is disconnected.
+
+## Network live tile
+
+Choose **Network** in an LCD key's Display selector and set the **TCP RTT target** host. The key shows upload, download, and a TCP connection time to that host on a black 64 × 64 display. Native macOS 64-bit interface counters are sampled once per second; RTT is checked about every 15 seconds with a bounded timeout. The probe uses TCP port 443 and closes immediately after the handshake. The display distinguishes a measured zero, unavailable baseline, stale last value, and disconnected interface.
+
+The sampler uses active Ethernet interface counters and selects a VPN tunnel when one is up, so encrypted VPN traffic is not added to its tunnel payload a second time. Loopback and unrelated virtual interfaces are excluded. Counter resets, interface changes, and sampling gaps longer than five seconds reset the rate baseline. Like the other live tiles, Network sampling runs only when the device is connected and the tile is on the active page; it uses the shared Live Tile scheduler and serialized LCD output path.
 
 ## Build and install
 

@@ -14,6 +14,7 @@ swiftc \
   -framework Combine \
   -framework CoreGraphics \
   -framework CoreAudio \
+  -framework Network \
   -framework ApplicationServices \
   "$ROOT_DIR/Sources/Models.swift" \
   "$ROOT_DIR/Sources/AgentRadar.swift" \
@@ -21,6 +22,7 @@ swiftc \
   "$ROOT_DIR/Sources/LCDArtworkPipeline.swift" \
   "$ROOT_DIR/Sources/LiveTiles.swift" \
   "$ROOT_DIR/Sources/SystemStats.swift" \
+  "$ROOT_DIR/Sources/NetworkLiveTile.swift" \
   "$ROOT_DIR/Sources/HIDInputParser.swift" \
   "$ROOT_DIR/Sources/SystemVolumeFeedback.swift" \
   "$ROOT_DIR/Sources/InputPermissionStatus.swift" \

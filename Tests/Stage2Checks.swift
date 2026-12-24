@@ -114,6 +114,10 @@ struct Stage2Checks {
         testLiveTileFormattingAndState()
         testSystemStatsConfigurationAndNativeCalculations()
         testSystemStatsArtworkAndSamplingOverhead()
+        testNetworkConfigurationAndIndependentAction()
+        testNetworkCounterCalculationsAndInterfaceTransitions()
+        testNetworkSamplingCadenceTimeoutAndReconnect()
+        testNetworkArtworkAndSamplingOverhead()
         testCustomLiveTileContractAndMigration()
         testCustomLiveTileCommandExecution()
         testCustomLiveTileCancellationStopsDescendants()
@@ -701,6 +705,272 @@ struct Stage2Checks {
         if let latestSample {
             print("System Stats native sample: CPU \(latestSample.cpuPercent.map { "\($0)%" } ?? "—") · RAM \(latestSample.ramPercent.map { "\($0)%" } ?? "—") · SSD \(latestSample.ssdPercent.map { "\($0)%" } ?? "—")")
         }
+    }
+
+    private static func testNetworkConfigurationAndIndependentAction() {
+        expect(LiveTileSourceKey.network(.defaults).interval == 1, "Network throughput samples once per second")
+        expect(NetworkLatencyProbe.refreshInterval == 15, "Network RTT probe cadence is fifteen seconds")
+        expect(NetworkLatencyProbe.timeoutSeconds <= 1, "Network RTT probe has a sub-second timeout")
+        expect(NetworkLiveTileConfiguration(probeHost: "  example.com  ").probeHost == "example.com", "network probe host is trimmed")
+
+        let configuration = NetworkLiveTileConfiguration(probeHost: "gateway.example")
+        let control = ControlProfile(
+            id: "key4",
+            action: .launchApp,
+            appPath: "/System/Applications/Utilities/Console.app",
+            display: .network,
+            network: configuration
+        )
+        if let encoded = try? JSONEncoder().encode(control),
+           let decoded = try? JSONDecoder().decode(ControlProfile.self, from: encoded) {
+            expect(decoded.display == .network && decoded.network == configuration, "Network display and probe host persist per key")
+            expect(decoded.action == .launchApp && decoded.appPath == control.appPath, "Network display keeps its independent press action")
+            expect(decoded != ControlProfile(id: "key4", action: .launchApp, appPath: control.appPath), "Network configuration does not collapse into action settings")
+        } else {
+            expect(false, "Network display profile round trips")
+        }
+        let legacyNetwork = Data(#"{"id":"key5","display":"network"}"#.utf8)
+        if let decoded = try? JSONDecoder().decode(ControlProfile.self, from: legacyNetwork) {
+            expect(decoded.network == .defaults, "Network profiles without probe settings receive the default target")
+        } else {
+            expect(false, "Network display decodes without optional configuration")
+        }
+    }
+
+    private static func testNetworkCounterCalculationsAndInterfaceTransitions() {
+        var sampler = NetworkThroughputSampler()
+        let first = NetworkInterfaceByteCounters(name: "en0", receivedBytes: 2_000, transmittedBytes: 1_000)
+        let baseline = sampler.sample([first], now: 10)
+        expect(baseline.connection == .connected && baseline.uploadBytesPerSecond == nil, "first network sample seeds an unavailable rate baseline")
+
+        let second = NetworkInterfaceByteCounters(name: "en0", receivedBytes: 3_500, transmittedBytes: 2_000)
+        let regular = sampler.sample([second], now: 11)
+        expect(regular.uploadBytesPerSecond == 1_000 && regular.downloadBytesPerSecond == 1_500, "native counter deltas map transmit to upload and receive to download")
+
+        let reset = sampler.sample([
+            NetworkInterfaceByteCounters(name: "en0", receivedBytes: 100, transmittedBytes: 100)
+        ], now: 12)
+        expect(reset.uploadBytesPerSecond == nil && reset.downloadBytesPerSecond == nil, "counter resets seed a fresh baseline instead of wrapping")
+        let afterReset = sampler.sample([
+            NetworkInterfaceByteCounters(name: "en0", receivedBytes: 300, transmittedBytes: 500)
+        ], now: 13)
+        expect(afterReset.uploadBytesPerSecond == 400 && afterReset.downloadBytesPerSecond == 200, "rates recover after a counter reset")
+
+        let afterSleep = sampler.sample([
+            NetworkInterfaceByteCounters(name: "en0", receivedBytes: 1_300, transmittedBytes: 1_500)
+        ], now: 20)
+        expect(afterSleep.uploadBytesPerSecond == nil && afterSleep.downloadBytesPerSecond == nil, "a long sleep or sampling gap resets throughput deltas")
+        var wakeSampler = NetworkThroughputSampler()
+        _ = wakeSampler.sample([
+            NetworkInterfaceByteCounters(name: "en0", receivedBytes: 10_000, transmittedBytes: 10_000)
+        ], now: 50, wallNow: 1_000)
+        let afterWake = wakeSampler.sample([
+            NetworkInterfaceByteCounters(name: "en0", receivedBytes: 10_500, transmittedBytes: 10_500)
+        ], now: 51, wallNow: 1_030)
+        expect(afterWake.uploadBytesPerSecond == nil, "wall-clock sleep detection resets throughput even if the monotonic clock barely advances")
+        let interfaceChange = sampler.sample([
+            NetworkInterfaceByteCounters(name: "en1", receivedBytes: 5_000, transmittedBytes: 5_000)
+        ], now: 21)
+        expect(interfaceChange.didChangeInterfaces && interfaceChange.uploadBytesPerSecond == nil, "interface transitions do not mix unrelated counters")
+        let disconnected = sampler.sample([], now: 22)
+        expect(disconnected.connection == .disconnected && disconnected.uploadBytesPerSecond == nil, "no eligible interface is distinct from zero throughput")
+        let reconnected = sampler.sample([
+            NetworkInterfaceByteCounters(name: "en1", receivedBytes: 5_000, transmittedBytes: 5_000)
+        ], now: 23)
+        expect(reconnected.connection == .connected && reconnected.uploadBytesPerSecond == nil, "reconnect starts with a fresh counter baseline")
+
+        let selected = NetworkInterfaceSelector.select(from: [
+            NetworkInterfaceByteCounters(name: "en0", receivedBytes: 100, transmittedBytes: 100),
+            NetworkInterfaceByteCounters(name: "utun2", receivedBytes: 200, transmittedBytes: 200),
+            NetworkInterfaceByteCounters(name: "utun9", receivedBytes: 300, transmittedBytes: 300),
+            NetworkInterfaceByteCounters(name: "lo0", receivedBytes: 400, transmittedBytes: 400, isLoopback: true),
+        ])
+        expect(selected.map(\.name) == ["utun9"], "VPN tunnel counters take precedence over encrypted physical counters and duplicate tunnels")
+        let disconnectedInterfaces = NetworkInterfaceSelector.select(from: [
+            NetworkInterfaceByteCounters(name: "en0", receivedBytes: 0, transmittedBytes: 0, isRunning: false),
+            NetworkInterfaceByteCounters(name: "lo0", receivedBytes: 0, transmittedBytes: 0, isLoopback: true),
+        ])
+        expect(disconnectedInterfaces.isEmpty, "down and loopback interfaces are excluded from network throughput")
+
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(0) == "0 B/s", "zero throughput remains a measured zero")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(999) == "999 B/s", "sub-kilobyte throughput uses bytes per second")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(1_000) == "1.0 KB/s", "kilobyte throughput uses decimal units")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(1_250_000) == "1.3 MB/s", "megabyte throughput rounds to a glanceable tenth")
+        expect(NetworkLiveTileArtworkRenderer.formatThroughput(2_000_000_000) == "2.0 GB/s", "gigabyte throughput scales to the appropriate unit")
+    }
+
+    private static func testNetworkSamplingCadenceTimeoutAndReconnect() {
+        var interfaces = [NetworkInterfaceByteCounters(name: "en0", receivedBytes: 1_000, transmittedBytes: 1_000)]
+        var probeResults: [Int?] = [24, nil, 18]
+        var probeHosts: [String] = []
+        var probeTimeouts: [TimeInterval] = []
+        let sampler = NetworkLiveTileSampler(
+            interfaceSnapshotProvider: { interfaces },
+            latencyProbe: { host, port, timeout, _ in
+                probeHosts.append("\(host):\(port)")
+                probeTimeouts.append(timeout)
+                return probeResults.isEmpty ? nil : probeResults.removeFirst()
+            }
+        )
+        let configuration = NetworkLiveTileConfiguration(probeHost: "rtt.example")
+        func sample(_ now: TimeInterval) -> NetworkLiveMetrics? {
+            try? sampler.sample(configuration: configuration, now: now, cancellation: LiveTileCancellationToken())
+        }
+
+        let initial = sample(100)
+        expect(initial?.latencyMilliseconds == 24 && initial?.latencyFreshness == .current, "first connected network sample performs a fresh latency probe")
+        let zero = sample(101)
+        expect(zero?.uploadBytesPerSecond == 0 && zero?.downloadBytesPerSecond == 0, "unchanged counters render as connected zero throughput")
+        _ = sample(114)
+        expect(probeHosts.count == 1, "latency probes do not repeat before the fifteen-second interval")
+        let timedOut = sample(115)
+        expect(timedOut?.latencyMilliseconds == 24 && timedOut?.latencyFreshness == .stale, "failed latency probes retain the last RTT as stale data")
+        expect(probeHosts == ["rtt.example:443", "rtt.example:443"], "latency probe calls the configured destination and port")
+        expect(probeTimeouts.allSatisfy { $0 > 0 && $0 <= 1 }, "every latency attempt receives a bounded timeout")
+
+        interfaces = [NetworkInterfaceByteCounters(name: "en1", receivedBytes: 20_000, transmittedBytes: 20_000)]
+        let changed = sample(116)
+        expect(changed?.uploadBytesPerSecond == nil && changed?.latencyMilliseconds == 18, "interface changes reset throughput and probe the new path immediately")
+        interfaces = []
+        let offline = sample(117)
+        expect(offline?.connection == .disconnected && offline?.latencyMilliseconds == nil, "disconnect clears rates and latency state explicitly")
+        interfaces = [NetworkInterfaceByteCounters(name: "en1", receivedBytes: 21_000, transmittedBytes: 21_000)]
+        let reconnected = sample(118)
+        expect(reconnected?.connection == .connected && reconnected?.uploadBytesPerSecond == nil, "device or network reconnect cannot reuse an old throughput baseline")
+    }
+
+    private static func testNetworkArtworkAndSamplingOverhead() {
+        let renderer = NetworkLiveTileArtworkRenderer()
+        let metrics = NetworkLiveMetrics(
+            uploadBytesPerSecond: 0,
+            downloadBytesPerSecond: 1_250_000,
+            latencyMilliseconds: 38,
+            connection: .connected,
+            latencyFreshness: .current
+        )
+        var state = LiveTileState.unavailable
+        state.accept(LiveTilePayload(value: "network", label: "network", network: metrics))
+        let fresh = renderer.render(state)
+        var staleState = state
+        staleState.markCollectionFailed()
+        let stale = renderer.render(staleState)
+        let disconnectedMetrics = NetworkLiveMetrics(
+            uploadBytesPerSecond: nil,
+            downloadBytesPerSecond: nil,
+            latencyMilliseconds: nil,
+            connection: .disconnected,
+            latencyFreshness: .unavailable
+        )
+        var disconnectedState = LiveTileState.unavailable
+        disconnectedState.accept(LiveTilePayload(value: "network", label: "network", network: disconnectedMetrics))
+        let disconnected = renderer.render(disconnectedState)
+        guard let fresh,
+              let stale,
+              let disconnected,
+              fresh.pixelsWide == 64,
+              fresh.pixelsHigh == 64,
+              let corner = fresh.colorAt(x: 1, y: 1)?.usingColorSpace(.deviceRGB),
+              let freshFingerprint = UniversalLiveTileRenderer.fingerprint(of: fresh),
+              let staleFingerprint = UniversalLiveTileRenderer.fingerprint(of: stale),
+              let disconnectedFingerprint = UniversalLiveTileRenderer.fingerprint(of: disconnected) else {
+            expect(false, "render fresh, stale, and disconnected Network artwork at 64 × 64")
+            return
+        }
+        expect(corner.redComponent == 0 && corner.greenComponent == 0 && corner.blueComponent == 0, "Network uses a pure black LCD background")
+        expect(freshFingerprint != staleFingerprint && freshFingerprint != disconnectedFingerprint, "fresh, stale, and disconnected Network states render distinctly")
+        expect(containsRedPixel(fresh, yRange: 6..<26), "upload row includes a red upward arrow")
+        expect(containsBluePixel(fresh, yRange: 21..<41), "download row includes a blue downward arrow")
+        expect(containsGreenPixel(fresh, yRange: 46..<62), "low RTT uses a semantic green latency color")
+        expect(UniversalLiveTileRenderer.fingerprint(of: renderer.render(state)!) == freshFingerprint, "unchanged Network values keep the same artwork fingerprint")
+
+        let stableSampler = NetworkLiveTileSampler(
+            interfaceSnapshotProvider: { [NetworkInterfaceByteCounters(name: "en0", receivedBytes: 50_000, transmittedBytes: 40_000)] },
+            latencyProbe: { _, _, _, _ in 25 }
+        )
+        let stableConfiguration = NetworkLiveTileConfiguration()
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var lastFingerprint: Data?
+        var changedFrames = 0
+        let cpuBefore = processCPUTime()
+        for index in 0..<100 {
+            if let sampled = try? stableSampler.sample(
+                configuration: stableConfiguration,
+                now: startedAt + Double(index),
+                cancellation: LiveTileCancellationToken()
+            ) {
+                var sampledState = LiveTileState.unavailable
+                sampledState.accept(LiveTilePayload(value: "network", label: "network", network: sampled))
+                if let fingerprint = renderer.render(sampledState).flatMap(UniversalLiveTileRenderer.fingerprint(of:)),
+                   fingerprint != lastFingerprint {
+                    changedFrames += 1
+                    lastFingerprint = fingerprint
+                }
+            }
+        }
+        let cpuMilliseconds = (processCPUTime() - cpuBefore) * 1_000
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+        var processUsage = rusage()
+        _ = getrusage(RUSAGE_SELF, &processUsage)
+        let peakRSSMegabytes = Double(processUsage.ru_maxrss) / 1_048_576
+        expect(changedFrames <= 2, "stable one-second samples deduplicate unchanged Network LCD artwork")
+        expect(elapsed < 5, "100 in-memory Network samples and artwork renders complete within a bounded review interval")
+        print(String(format: "Network 100-sample review: %.3f ms wall/sample · %.3f ms process CPU total · peak RSS %.1f MB · %d LCD frames / 100 samples", elapsed * 10, cpuMilliseconds, peakRSSMegabytes, changedFrames))
+
+        let nativeStart = ProcessInfo.processInfo.systemUptime
+        let nativeCPUStart = processCPUTime()
+        var nativeReadCount = 0
+        var firstNativeReadFailure: String?
+        for _ in 0..<100 {
+            do {
+                _ = try NetworkInterfaceCounterReader.read()
+                nativeReadCount += 1
+            } catch {
+                if firstNativeReadFailure == nil { firstNativeReadFailure = error.localizedDescription }
+            }
+        }
+        let nativeElapsed = ProcessInfo.processInfo.systemUptime - nativeStart
+        let nativeCPUMilliseconds = (processCPUTime() - nativeCPUStart) * 1_000
+        expect(nativeReadCount == 100 && nativeElapsed < 5, "100 native 64-bit interface counter snapshots complete\(firstNativeReadFailure.map { ": \($0)" } ?? "")")
+        print(String(format: "Native interface counter reads: %.3f ms wall/sample · %.3f ms process CPU total", nativeElapsed * 10, nativeCPUMilliseconds))
+    }
+
+    private static func processCPUTime() -> TimeInterval {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        return TimeInterval(usage.ru_utime.tv_sec) + TimeInterval(usage.ru_utime.tv_usec) / 1_000_000
+            + TimeInterval(usage.ru_stime.tv_sec) + TimeInterval(usage.ru_stime.tv_usec) / 1_000_000
+    }
+
+    private static func containsRedPixel(_ bitmap: NSBitmapImageRep, yRange: Range<Int>) -> Bool {
+        for y in yRange {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if color.redComponent > 0.35
+                    && color.redComponent > color.greenComponent * 1.45
+                    && color.redComponent > color.blueComponent * 1.45 { return true }
+            }
+        }
+        return false
+    }
+
+    private static func containsBluePixel(_ bitmap: NSBitmapImageRep, yRange: Range<Int>) -> Bool {
+        for y in yRange {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if color.blueComponent > 0.55 && color.blueComponent > color.redComponent * 1.25 { return true }
+            }
+        }
+        return false
+    }
+
+    private static func containsGreenPixel(_ bitmap: NSBitmapImageRep, yRange: Range<Int>) -> Bool {
+        for y in yRange {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if color.greenComponent > 0.55 && color.greenComponent > color.redComponent * 1.25 { return true }
+            }
+        }
+        return false
     }
 
     private static func containsChromaticPixel(_ bitmap: NSBitmapImageRep, yRange: Range<Int>? = nil) -> Bool {

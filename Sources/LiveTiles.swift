@@ -16,19 +16,22 @@ struct LiveTilePayload: Equatable, Sendable {
     let label: String?
     let status: LiveTileStatus?
     let systemStats: SystemStatsMetrics?
+    let network: NetworkLiveMetrics?
 
     init(
         version: Int = 1,
         value: String,
         label: String? = nil,
         status: LiveTileStatus? = nil,
-        systemStats: SystemStatsMetrics? = nil
+        systemStats: SystemStatsMetrics? = nil,
+        network: NetworkLiveMetrics? = nil
     ) {
         self.version = version
         self.value = value
         self.label = label
         self.status = status
         self.systemStats = systemStats
+        self.network = network
     }
 }
 
@@ -103,12 +106,14 @@ protocol LiveTileRenderer {
 enum LiveTileSourceKey: Hashable {
     case tokensToday
     case systemStats
+    case network(NetworkLiveTileConfiguration)
     case custom(CustomLiveTileConfiguration)
 
     var interval: TimeInterval {
         switch self {
         case .tokensToday: return 60
         case .systemStats: return SystemStatsSampler.cpuAndRAMRefreshInterval
+        case .network: return NetworkLiveTileSampler.throughputRefreshInterval
         case .custom(let configuration): return TimeInterval(configuration.refreshIntervalSeconds)
         }
     }
@@ -117,6 +122,7 @@ enum LiveTileSourceKey: Hashable {
         switch self {
         case .tokensToday: return TokscaleLiveTileDataSource()
         case .systemStats: return SystemStatsLiveTileDataSource()
+        case .network(let configuration): return NetworkLiveTileDataSource(configuration: configuration)
         case .custom(let configuration): return CustomLiveTileDataSource(configuration: configuration)
         }
     }

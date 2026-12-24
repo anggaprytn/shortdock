@@ -19,6 +19,7 @@ swiftc \
   -framework SwiftUI \
   -framework CoreGraphics \
   -framework CoreAudio \
+  -framework Network \
   -framework IOKit \
   -framework CoreFoundation \
   -framework UniformTypeIdentifiers \
