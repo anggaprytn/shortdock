@@ -4,7 +4,7 @@ Audit date: 2026-12-25. The feature freeze is in effect. Sentinel remains deferr
 
 ## Recommendation
 
-**Release hold while GitHub Actions verifies the two CI portability fixes below.** Local Stage 2 passes, the signed candidate is version 0.2.0/build 3, and the previous working bundle was preserved. The owner reports manually testing the current application and confirming that existing functionality works. The detailed physical acceptance matrix was not recorded here, and no seven-day endurance test has been performed. ShortDock was not launched or restarted during release preparation.
+**GO for v0.2.0 publication.** Local Stage 2 and GitHub Actions pass, the signed canonical candidate is version 0.2.0/build 3, and the previous working bundle was preserved. The owner reports manually testing the current application and confirming that existing functionality works. The detailed physical acceptance matrix was not recorded here, and no seven-day endurance test has been performed. ShortDock was not launched or restarted during release preparation.
 
 ## Confirmed defects and severity
 
@@ -15,8 +15,8 @@ Audit date: 2026-12-25. The feature freeze is in effect. Sentinel remains deferr
 | Medium | A terminal detail lookup returning 404 changed a tracked deployment to unknown and stopped further confirmation attempts. | Fixed. A 404 remains unknown and pending; later active polls retry the detail lookup. |
 | Medium | HTTP 429 responses did not honor `Retry-After`. | Fixed. Retry delay is parsed and shared across the three schedules; absent or invalid headers use a 60-second fallback. |
 | Medium | Portable backup and pre-import recovery snapshots omitted Coolify deployment and failure acknowledgment state. | Fixed in the previous audit. Non-secret state is exported and restored; Keychain credentials remain excluded. |
-| Medium | The macOS 15 Intel CI SDK did not expose `swapped_count` on its imported VM statistics struct, so the Stage 2 target failed to compile. | Fixed by deriving the same revision-one Mach statistics word count from the preceding stable field. Local Stage 2, x86_64 SDK typecheck, and signed build pass; GitHub Actions must confirm the Intel SDK build before publication. |
-| Low | Stage 2 compiled Spotify's metadata AppleScript through the installed app dictionary even when Spotify was absent; the CI runner has no Spotify installation. | Fixed by skipping dictionary compilation when Spotify is unavailable while continuing to verify the script's source fields. GitHub Actions must confirm the environment-independent test. |
+| Medium | The macOS 15 Intel CI SDK did not expose `swapped_count` on its imported VM statistics struct, so the Stage 2 target failed to compile. | Fixed by deriving the same revision-one Mach statistics word count from the preceding stable field. Local Stage 2, x86_64 SDK typecheck, signed build, and GitHub Actions pass. |
+| Low | Stage 2 compiled Spotify's metadata AppleScript through the installed app dictionary even when Spotify was absent; the CI runner has no Spotify installation. | Fixed by skipping dictionary compilation when Spotify is unavailable while continuing to verify the script's source fields. GitHub Actions passes without Spotify installed. |
 
 Provider API and physical acceptance risks remain below.
 
@@ -62,6 +62,7 @@ These request counts and timings come from fixtures and schedule arithmetic, not
 - Request payloads include logs/configuration snapshots with no documented field projection. Use a read-only token.
 - A history run with many slow pages can take longer than five minutes. It never overlaps another history run; active polling remains separate. Each request is limited by the existing eight-second request timeout.
 - ShortDock cannot confirm successful physical LCD delivery because the N3 protocol does not acknowledge output reports.
+- GitHub Actions reports that `actions/checkout@v4` targets Node.js 20 while the runner forces Node.js 24. The workflow passes; update the action in routine maintenance.
 
 Outages back off exponentially up to five minutes. A 429 response applies `Retry-After` as a shared cooldown, with a 60-second fallback. Reconnection starts active polling and application discovery immediately. Changes to the discovered app set trigger an immediate history pass.
 
@@ -95,7 +96,7 @@ The active profile has 48 artwork files: 18 referenced files (10.7 MB), 30 unref
 
 `Tools/verify-stage2.sh` passed after the final source changes. It covered schedule separation, request estimates, pagination and request budget, terminal state confirmation, baseline suppression, duplicate failure prevention, failure acknowledgment persistence, 429 retry delay, outage/reconnect, disconnected pause, unchanged LCD fingerprints, rapid input/page behavior, concurrent providers, overlays, network recovery, and canonical preview orientation. The new Mach statistics count also passed an x86_64 SDK typecheck. The canonical bundle passed deep strict code-signature verification, and `plutil -lint Resources/Info.plist` passed.
 
-The release build script also produced an ad-hoc development bundle; deep strict signature verification and `plutil -lint` passed. The new bundles were not launched, and ShortDock was not restarted. A gitleaks scan of the 2.43 MB tracked release tree found no leaks, and a source/document scan found no absolute user paths or local account identifiers. README links resolve, and the three protocol-reference URLs returned HTTP 200. The replacement hero is 2,298 × 1,728 pixels at 462,941 bytes, down from 1,282,606 bytes at the same dimensions; visual review found no noticeable degradation or visible credentials, endpoints, or personal paths.
+The release build script also produced an ad-hoc development bundle; deep strict signature verification and `plutil -lint` passed. GitHub Actions [run 51670227601](https://github.com/anggaprytn/shortdock/actions/runs/51670227601) passed patch formatting, Stage 2 reliability checks, and the app build on macOS 15 Intel. The new bundles were not launched, and ShortDock was not restarted. A gitleaks scan of the 2.43 MB tracked release tree found no leaks, and a source/document scan found no absolute user paths or local account identifiers. README links resolve, and the three protocol-reference URLs returned HTTP 200. The replacement hero is 2,298 × 1,728 pixels at 462,941 bytes, down from 1,282,606 bytes at the same dimensions; visual review found no noticeable degradation or visible credentials, endpoints, or personal paths.
 
 Fixture validation does not exercise the production Coolify API, physical USB timing, N3 rendering, or sustained daily use.
 
