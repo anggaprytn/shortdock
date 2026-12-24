@@ -1921,10 +1921,14 @@ private struct PortableBackupImportSheet: View {
                         value: preview.agentRadarSessionCount.map { "\($0) session(s)" } ?? "Not included"
                     )
                     LabeledContent("Provider connections", value: "\(preview.externalConnectionCount)")
+                    LabeledContent(
+                        "Coolify deployment state",
+                        value: "\(preview.coolifyTrackedDeploymentCount) tracked · \(preview.coolifyUnacknowledgedFailureCount) unacknowledged failure(s)"
+                    )
                 }
             }
 
-            Text("Import replaces profiles, pages, mappings, artwork, preferences, and provider connection settings. A recovery snapshot will be created first. API tokens stay in macOS Keychain and must be re-entered if they are unavailable. Shell actions are stored without running. Custom Live Tile commands stay paused after import until you start them.")
+            Text("Import replaces profiles, pages, mappings, artwork, preferences, provider connection settings, and Coolify failure state. A recovery snapshot will be created first. API tokens stay in macOS Keychain and must be re-entered if they are unavailable. Shell actions are stored without running. Custom Live Tile commands stay paused after import until you start them.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 

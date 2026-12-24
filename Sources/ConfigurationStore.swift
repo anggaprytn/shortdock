@@ -277,6 +277,22 @@ final class ProfileStore {
                 connectionEncoder.encode(connectionArchive),
                 at: destination.appendingPathComponent("Connections.json")
             )
+
+            let deploymentStateURL = rootURL.appendingPathComponent("CoolifyDeployments.json")
+            let deploymentStates: [String: CoolifyPersistedConnectionState]
+            if fileManager.fileExists(atPath: deploymentStateURL.path) {
+                let values = try deploymentStateURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    throw PortableBackupError.unsafeEntry(deploymentStateURL.lastPathComponent)
+                }
+                deploymentStates = try CoolifyStateStore.decodeArchive(Data(contentsOf: deploymentStateURL))
+            } else {
+                deploymentStates = [:]
+            }
+            try AtomicConfigurationFile.replace(
+                try CoolifyStateStore.encodeArchive(deploymentStates),
+                at: destination.appendingPathComponent("CoolifyDeployments.json")
+            )
             return PortableConfigurationCopy(
                 profileNames: names,
                 includesAgentRadarArchive: includesAgentRadarArchive,
@@ -350,6 +366,20 @@ final class ProfileStore {
             } else {
                 stagedConnectionsData = try JSONEncoder().encode(ExternalConnectionArchive())
             }
+            let stagedDeploymentStateURL = inspection.stagingDirectoryURL.appendingPathComponent("CoolifyDeployments.json")
+            let stagedDeploymentStateData: Data
+            if fileManager.fileExists(atPath: stagedDeploymentStateURL.path) {
+                do {
+                    let data = try Data(contentsOf: stagedDeploymentStateURL)
+                    _ = try CoolifyStateStore.decodeArchive(data)
+                    stagedDeploymentStateData = data
+                } catch {
+                    try? fileManager.removeItem(at: importedProfiles)
+                    throw ConfigurationStorageError.interruptedRestore("the Coolify deployment state could not be validated: \(error.localizedDescription)")
+                }
+            } else {
+                stagedDeploymentStateData = try CoolifyStateStore.encodeArchive([:])
+            }
             let radarURL = rootURL.appendingPathComponent("AgentRadar.json")
             let oldRadarData: Data?
             if fileManager.fileExists(atPath: radarURL.path) {
@@ -384,6 +414,23 @@ final class ProfileStore {
             } else {
                 oldConnectionsData = nil
             }
+            let deploymentStateURL = rootURL.appendingPathComponent("CoolifyDeployments.json")
+            let oldDeploymentStateData: Data?
+            if fileManager.fileExists(atPath: deploymentStateURL.path) {
+                let values = try deploymentStateURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    try? fileManager.removeItem(at: importedProfiles)
+                    throw ConfigurationStorageError.interruptedRestore("the current Coolify deployment state is not a regular file and was left untouched")
+                }
+                do {
+                    oldDeploymentStateData = try Data(contentsOf: deploymentStateURL)
+                } catch {
+                    try? fileManager.removeItem(at: importedProfiles)
+                    throw ConfigurationStorageError.interruptedRestore("the current Coolify deployment state could not be preserved: \(error.localizedDescription)")
+                }
+            } else {
+                oldDeploymentStateData = nil
+            }
             let hadProfiles = fileManager.fileExists(atPath: profilesURL.path)
             var profilesInstalled = false
             do {
@@ -409,6 +456,7 @@ final class ProfileStore {
                     try fileManager.removeItem(at: radarURL)
                 }
                 try AtomicConfigurationFile.replace(stagedConnectionsData, at: connectionsURL)
+                try AtomicConfigurationFile.replace(stagedDeploymentStateData, at: deploymentStateURL)
                 try synchronizeDirectory(rootURL)
             } catch {
                 do {
@@ -435,6 +483,11 @@ final class ProfileStore {
                         try AtomicConfigurationFile.replace(oldConnectionsData, at: connectionsURL)
                     } else if fileManager.fileExists(atPath: connectionsURL.path) {
                         try fileManager.removeItem(at: connectionsURL)
+                    }
+                    if let oldDeploymentStateData {
+                        try AtomicConfigurationFile.replace(oldDeploymentStateData, at: deploymentStateURL)
+                    } else if fileManager.fileExists(atPath: deploymentStateURL.path) {
+                        try fileManager.removeItem(at: deploymentStateURL)
                     }
                     try? fileManager.removeItem(at: importedProfiles)
                 } catch {
@@ -558,6 +611,15 @@ final class ProfileStore {
                 let archive = try JSONDecoder().decode(ExternalConnectionArchive.self, from: Data(contentsOf: connectionsURL))
                 try archive.validate()
                 try fileManager.copyItem(at: connectionsURL, to: staging.appendingPathComponent("Connections.json"))
+            }
+            let deploymentStateURL = rootURL.appendingPathComponent("CoolifyDeployments.json")
+            if fileManager.fileExists(atPath: deploymentStateURL.path) {
+                let values = try deploymentStateURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    throw PortableBackupError.unsafeEntry(deploymentStateURL.lastPathComponent)
+                }
+                _ = try CoolifyStateStore.decodeArchive(Data(contentsOf: deploymentStateURL))
+                try fileManager.copyItem(at: deploymentStateURL, to: staging.appendingPathComponent("CoolifyDeployments.json"))
             }
             try AtomicConfigurationFile.replace(try Self.encode(preferences), at: staging.appendingPathComponent("Preferences.json"))
             let metadata = AutomaticSnapshotMetadata(

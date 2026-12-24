@@ -302,8 +302,16 @@ struct Stage2Checks {
         do {
             let source = ProfileStore(rootURL: sourceRoot)
             let executionMarker = base.appendingPathComponent("import-command-ran.txt")
+            let sharedConnection = ExternalConnectionConfiguration(
+                id: "portable-coolify",
+                name: "Production Coolify",
+                instanceURL: "https://coolify.example.test",
+                pollingIntervalSeconds: 15
+            )
             var primary = PadProfile.starter(named: "Primary")
             primary.pages[0].name = "Studio"
+            primary.pages[1].name = "Research"
+            primary.pages[2].name = "Operations"
             var key = primary.control("key1", pageID: "page1")
             key.title = "Network"
             key.action = .shellCommand
@@ -313,7 +321,27 @@ struct Stage2Checks {
             key.customLiveTile = CustomLiveTileConfiguration(command: "touch '\(executionMarker.path)'", refreshIntervalSeconds: 15)
             key.iconFilename = "key1-art.png"
             primary.setControl(key, pageID: "page1")
+            var pageTwoKey = primary.control("key2", pageID: "page2")
+            pageTwoKey.action = .shortcut
+            pageTwoKey.shortcut = "⌘R"
+            pageTwoKey.display = .network
+            pageTwoKey.network = NetworkLiveTileConfiguration(probeHost: "edge.example")
+            primary.setControl(pageTwoKey, pageID: "page2")
+            var spotifyKey = primary.control("key4", pageID: "page2")
+            spotifyKey.display = .spotifyNowPlaying
+            primary.setControl(spotifyKey, pageID: "page2")
+            var pageThreeKey = primary.control("key3", pageID: "page3")
+            pageThreeKey.action = .systemMediaKey
+            pageThreeKey.systemMediaKey = .playPause
+            pageThreeKey.display = .systemStats
+            pageThreeKey.systemStats = SystemStatsConfiguration(metrics: [.ram], semanticColorsEnabled: true)
+            primary.setControl(pageThreeKey, pageID: "page3")
+            var coolifyKey = primary.control("key4", pageID: "page3")
+            coolifyKey.display = .coolifyDeployments
+            coolifyKey.coolifyConnectionID = sharedConnection.id
+            primary.setControl(coolifyKey, pageID: "page3")
             primary.setControl(ControlProfile(id: "knob1CW", action: .shortcut, shortcut: "⌘+") )
+            primary.setControl(ControlProfile(id: "knob2CCW", action: .systemMediaKey, systemMediaKey: .volumeDown))
 
             let assetDirectory = source.profileDirectoryURL(for: primary.name)
                 .appendingPathComponent("pages", isDirectory: true)
@@ -324,13 +352,26 @@ struct Stage2Checks {
             try source.save(primary, preferences: PortableAppPreferences(appearance: "dark", selectedProfileName: "Primary"))
             _ = try source.create(named: "Secondary")
             try Data(#"{"sessions":[]}"#.utf8).write(to: sourceRoot.appendingPathComponent("AgentRadar.json"))
-            let sharedConnection = ExternalConnectionConfiguration(
-                id: "portable-coolify",
-                name: "Production Coolify",
-                instanceURL: "https://coolify.example.test",
-                pollingIntervalSeconds: 15
-            )
             try ExternalConnectionStore(rootURL: sourceRoot).save(ExternalConnectionArchive(connections: [sharedConnection]))
+            var coolifyState = CoolifyPersistedConnectionState()
+            let coolifyBaseline = Date(timeIntervalSince1970: 1_700_000_000)
+            coolifyState.apply([
+                CoolifyDeploymentObservation(
+                    deploymentID: "portable-active",
+                    applicationUUID: "app-1",
+                    lifecycle: .running,
+                    createdAt: coolifyBaseline
+                )
+            ], at: coolifyBaseline)
+            coolifyState.apply([
+                CoolifyDeploymentObservation(
+                    deploymentID: "portable-active",
+                    applicationUUID: "app-1",
+                    lifecycle: .failed,
+                    createdAt: coolifyBaseline.addingTimeInterval(1)
+                )
+            ], at: coolifyBaseline.addingTimeInterval(1))
+            try CoolifyStateStore(rootURL: sourceRoot).save(coolifyState, connectionID: sharedConnection.id)
             let portableCredentials = MemoryExternalCredentialStore()
             try portableCredentials.setCredential("portable-secret-token", for: sharedConnection.id)
 
@@ -342,11 +383,12 @@ struct Stage2Checks {
             )
             let inspection = try PortableBackupArchive.inspect(archiveAt: archiveURL)
             expect(inspection.preview.profiles.count == 2, "portable backup previews every profile")
-            expect(inspection.preview.profiles.first(where: { $0.id == "Primary" })?.pageNames.contains("Studio") == true, "portable preview lists saved pages")
+            expect(inspection.preview.profiles.first(where: { $0.id == "Primary" })?.pageNames == ["Studio", "Research", "Operations"], "portable preview lists every saved page")
             expect(inspection.preview.profiles.first(where: { $0.id == "Primary" })?.shellCommandCount == 1, "portable preview identifies executable actions without running them")
             expect(inspection.preview.customLiveTileCommandCount == 1, "portable preview identifies custom Live Tile commands")
             expect(inspection.preview.agentRadarSessionCount == 0, "portable backup includes validated Agent Radar state")
             expect(inspection.preview.externalConnectionCount == 1, "portable backup preserves non-secret provider connection settings")
+            expect(inspection.preview.coolifyTrackedDeploymentCount == 1 && inspection.preview.coolifyUnacknowledgedFailureCount == 1, "portable preview includes the tracked Coolify failure and acknowledgment state")
             let archivedConnectionData = try Data(contentsOf: inspection.stagingDirectoryURL.appendingPathComponent("Connections.json"))
             expect(String(data: archivedConnectionData, encoding: .utf8)?.contains("portable-secret-token") != true, "portable backup excludes Keychain API credentials")
 
@@ -361,20 +403,28 @@ struct Stage2Checks {
 
             let destination = ProfileStore(rootURL: destinationRoot)
             _ = try destination.create(named: "Old")
+            try CoolifyStateStore(rootURL: destinationRoot).save(CoolifyPersistedConnectionState(), connectionID: "old-connection")
             let restoredPreferences = try destination.applyBackup(
                 inspection,
                 currentPreferences: PortableAppPreferences(appearance: "dark", selectedProfileName: "Old")
             )
             let restored = try destination.load(named: "Primary").profile
             let restoredConnections = try ExternalConnectionStore(rootURL: destinationRoot).load().connections
+            let restoredCoolifyState = try CoolifyStateStore(rootURL: destinationRoot).load(connectionID: sharedConnection.id)
             let restoredNames = try destination.names().sorted()
             let fullSnapshotCount = try destination.snapshotCount(fullConfiguration: true)
             expect(restoredPreferences == PortableAppPreferences(appearance: "light", selectedProfileName: "Secondary"), "portable backup restores application preferences")
             expect(restoredNames == ["Primary", "Secondary"], "portable backup replaces all profiles")
             expect(restored.pages[0].control("key1").network.probeHost == "gateway.example", "portable backup preserves Live Tile configuration")
+            expect(restored.pages[1].control("key2").network.probeHost == "edge.example", "portable backup preserves page-specific Network configuration")
+            expect(restored.pages[1].control("key4").display == .spotifyNowPlaying, "portable backup preserves Spotify tile selection")
+            expect(restored.pages[2].control("key3").systemStats == SystemStatsConfiguration(metrics: [.ram], semanticColorsEnabled: true), "portable backup preserves page-specific System Stats configuration")
+            expect(restored.pages[2].control("key4").display == .coolifyDeployments && restored.pages[2].control("key4").coolifyConnectionID == sharedConnection.id, "portable backup preserves Coolify tile selection and connection reference")
             expect(restored.pages[0].control("key1").shellCommand == "touch '\(executionMarker.path)'", "portable backup preserves configured actions")
             expect(restored.control("knob1CW").shortcut == "⌘+", "portable backup preserves rotary mappings")
+            expect(restored.control("knob2CCW").systemMediaKey == .volumeDown, "portable backup preserves rotary media actions")
             expect(restoredConnections == [sharedConnection], "portable restore reinstates non-secret connection settings")
+            expect(restoredCoolifyState.snapshot(health: .fresh).unacknowledgedFailureCount == 1, "portable restore preserves Coolify failure acknowledgment state")
             let restoredAsset = destination.profileDirectoryURL(for: "Primary")
                 .appendingPathComponent("pages", isDirectory: true)
                 .appendingPathComponent("page1", isDirectory: true)
@@ -382,6 +432,9 @@ struct Stage2Checks {
                 .appendingPathComponent("key1-art.png")
             expect(FileManager.default.fileExists(atPath: restoredAsset.path), "portable backup carries artwork with relative references")
             expect(FileManager.default.fileExists(atPath: destinationRoot.appendingPathComponent("AgentRadar.json").path), "portable restore includes Agent Radar archive")
+            let fullSnapshotRoot = destinationRoot.appendingPathComponent("Backups/Automatic/Full", isDirectory: true)
+            let fullSnapshot = try FileManager.default.contentsOfDirectory(at: fullSnapshotRoot, includingPropertiesForKeys: nil).first
+            expect(fullSnapshot.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("CoolifyDeployments.json").path) } == true, "pre-import recovery snapshot includes Coolify failure state")
             expect(fullSnapshotCount == 1, "portable restore snapshots the replaced configuration")
             expect(!FileManager.default.fileExists(atPath: executionMarker.path), "preview and import never execute stored shell commands")
 
@@ -398,6 +451,18 @@ struct Stage2Checks {
             } catch {
                 expect((try? Data(contentsOf: brokenURL)) == unreadableData, "failed replacement preserves the original unreadable bytes")
                 expect((try? damaged.snapshotCount()) == 1, "failed replacement keeps a recovery snapshot")
+            }
+
+            let damagedCoolifyRoot = base.appendingPathComponent("Damaged-Coolify", isDirectory: true)
+            let damagedCoolifyURL = damagedCoolifyRoot.appendingPathComponent("CoolifyDeployments.json")
+            let damagedCoolifyData = Data("{not-json".utf8)
+            try FileManager.default.createDirectory(at: damagedCoolifyRoot, withIntermediateDirectories: true)
+            try damagedCoolifyData.write(to: damagedCoolifyURL, options: .atomic)
+            do {
+                try CoolifyStateStore(rootURL: damagedCoolifyRoot).save(CoolifyPersistedConnectionState(), connectionID: "preserve-corruption")
+                expect(false, "unreadable Coolify failure state cannot be silently replaced")
+            } catch {
+                expect((try? Data(contentsOf: damagedCoolifyURL)) == damagedCoolifyData, "failed Coolify state replacement preserves the original unreadable bytes")
             }
 
             let migrating = ProfileStore(rootURL: migrationRoot)
@@ -607,6 +672,10 @@ struct Stage2Checks {
         expect(ExternalPollingBackoff.delay(interval: 10, consecutiveFailures: 1) == 10, "first Coolify retry uses the configured polling interval")
         expect(ExternalPollingBackoff.delay(interval: 10, consecutiveFailures: 2) == 20, "Coolify retry backoff doubles after a failure")
         expect(ExternalPollingBackoff.delay(interval: 10, consecutiveFailures: 20) == 300, "Coolify retry backoff is capped at five minutes")
+        let discoveryTime = Date(timeIntervalSince1970: 100)
+        expect(CoolifyConnectionMonitor.shouldRefreshApplicationDiscovery(lastRefresh: nil, now: discoveryTime), "Coolify discovery refreshes on the first poll")
+        expect(!CoolifyConnectionMonitor.shouldRefreshApplicationDiscovery(lastRefresh: discoveryTime, now: discoveryTime.addingTimeInterval(59.9)), "Coolify discovery cache remains valid before its 60-second refresh")
+        expect(CoolifyConnectionMonitor.shouldRefreshApplicationDiscovery(lastRefresh: discoveryTime, now: discoveryTime.addingTimeInterval(60)), "Coolify discovery refreshes at the 60-second boundary")
 
         var profile = PadProfile.starter(named: "Shared Coolify")
         var firstKey = profile.control("key1", pageID: "page1")
@@ -628,7 +697,8 @@ struct Stage2Checks {
         expect(decoded?.action == .systemMediaKey && decoded?.systemMediaKey == .nextTrack && decoded?.display == .coolifyDeployments && decoded?.coolifyConnectionID == connection.id, "Coolify display selection persists independently from its configured action")
 
         let transport = FixtureExternalRequestTransport()
-        transport.set("/api/v1/resources", json: #"[{"uuid":"app-1","name":"API","type":"App\\Models\\Application"},{"uuid":"service-1","name":"Database","type":"App\\Models\\Service"}]"#)
+        let resourcesFixture = #"[{"uuid":"app-1","name":"API","type":"App\\Models\\Application"},{"uuid":"service-1","name":"Database","type":"App\\Models\\Service"}]"#
+        transport.set("/api/v1/resources", json: resourcesFixture)
         transport.set("/api/v1/deployments", json: #"[{"deployment_uuid":"active-1","application_id":"10","status":"in_progress","created_at":"2023-11-14T22:13:20Z"}]"#)
         transport.set("/api/v1/deployments/applications/app-1", json: #"{"count":0,"deployments":[]}"#)
         let client = CoolifyDeploymentAPIClient(connection: connection, transport: transport)
@@ -656,13 +726,32 @@ struct Stage2Checks {
         expect(state.recentSuccessUntil == nil, "initial Coolify baseline does not show historical successful deployments")
         expect(state.snapshot(health: .fresh).activeDeploymentCount == 2, "multiple active Coolify deployments are counted together")
 
+        let unusedLogs = String(repeating: "fixture-log-", count: 256)
+        let unusedConfiguration = String(repeating: "fixture-config-", count: 256)
+        let historyRows: [[String: Any]] = [
+            ["deployment_uuid": "active-1", "application_id": "10", "status": "finished", "created_at": "2023-11-14T22:13:21Z", "logs": unusedLogs, "configuration_snapshot": unusedConfiguration],
+            ["deployment_uuid": "active-2", "application_id": "10", "status": "cancelled-by-user", "created_at": "2023-11-14T22:13:22Z", "logs": unusedLogs, "configuration_snapshot": unusedConfiguration],
+            ["deployment_uuid": "fast-failure", "application_id": "10", "status": "failed", "created_at": "2023-11-14T22:13:23Z", "logs": unusedLogs, "configuration_snapshot": unusedConfiguration],
+            ["deployment_uuid": "cancelled-1", "application_id": "10", "status": "cancelled-by-user", "created_at": "2023-11-14T22:13:24Z", "logs": unusedLogs, "configuration_snapshot": unusedConfiguration],
+        ]
+        let historyFixture = try! JSONSerialization.data(withJSONObject: ["count": historyRows.count, "deployments": historyRows])
+        let historyFixtureString = String(data: historyFixture, encoding: .utf8)!
+        var leanHistoryRows = historyRows
+        for index in leanHistoryRows.indices {
+            leanHistoryRows[index].removeValue(forKey: "logs")
+            leanHistoryRows[index].removeValue(forKey: "configuration_snapshot")
+        }
+        let leanHistoryFixture = try! JSONSerialization.data(withJSONObject: ["count": leanHistoryRows.count, "deployments": leanHistoryRows])
+        let unusedFixtureBytes = historyFixture.count - leanHistoryFixture.count
         transport.set("/api/v1/deployments", json: "[]")
-        transport.set("/api/v1/deployments/applications/app-1", json: #"{"count":4,"deployments":[{"deployment_uuid":"active-1","application_id":"10","status":"finished","created_at":"2023-11-14T22:13:21Z"},{"deployment_uuid":"active-2","application_id":"10","status":"cancelled-by-user","created_at":"2023-11-14T22:13:22Z"},{"deployment_uuid":"fast-failure","application_id":"10","status":"failed","created_at":"2023-11-14T22:13:23Z"},{"deployment_uuid":"cancelled-1","application_id":"10","status":"cancelled-by-user","created_at":"2023-11-14T22:13:24Z"}]}"#)
+        transport.set("/api/v1/deployments/applications/app-1", json: historyFixtureString)
         do {
             let observation = try await client.collect(token: "fixture-token", knownActiveDeployments: state.activeDeploymentsMissingFromNextSnapshot)
             state.apply(observation.deployments, at: baselineTime.addingTimeInterval(10))
             let snapshot = state.snapshot(health: .fresh)
             expect(observation.requestCount == 3, "Coolify fixture uses one resources request, one active request, and one application history request")
+            expect(observation.responseBytes == resourcesFixture.utf8.count + 2 + historyFixture.count, "Coolify fixture measures the full response bytes, including fields the decoder ignores")
+            expect(unusedFixtureBytes > 20_000, "Coolify fixture includes measurable unused logs and configuration snapshot payload")
             expect(snapshot.activeDeploymentCount == 0, "completed and cancelled deployments leave the active deployment count")
             expect(snapshot.unacknowledgedFailureCount == 1, "a fast failed deployment found in history becomes visible")
             expect(snapshot.visualState(now: baselineTime.addingTimeInterval(10)) == .failed(1), "unacknowledged Coolify failures outrank active and recent-success states")
@@ -671,8 +760,86 @@ struct Stage2Checks {
             expect(state.recentSuccessUntil == baselineTime.addingTimeInterval(15), "verified successful completion is shown for five seconds")
             state.apply(observation.deployments + observation.deployments, at: baselineTime.addingTimeInterval(11))
             expect(state.snapshot(health: .fresh).unacknowledgedFailureCount == 1, "duplicate response records do not duplicate failure counts")
+            let cachedObservation = try await client.collect(
+                token: "fixture-token",
+                knownActiveDeployments: [],
+                cachedApplicationUUIDs: observation.applicationUUIDs
+            )
+            expect(!cachedObservation.didRefreshApplicationDiscovery && cachedObservation.requestCount == 2, "cached Coolify discovery removes exactly one GET while active and history checks continue")
+            expect(cachedObservation.responseBytes == 2 + historyFixture.count, "cached Coolify polling still measures active and history payloads")
+            expect(transport.requests.suffix(2).allSatisfy { $0.url?.path != "/api/v1/resources" }, "cached Coolify poll skips the resources endpoint")
+            print(String(format: "Coolify fixture payload: %d response bytes / 3 initial GETs, including %d unused log/config bytes; %d bytes / 2 cached GETs", observation.responseBytes, unusedFixtureBytes, cachedObservation.responseBytes))
         } catch {
             expect(false, "deployment history fixture detects rapid terminal transitions: \(error)")
+        }
+
+        for applicationCount in [1, 10, 25, 50] {
+            let fixtureTransport = FixtureExternalRequestTransport()
+            let applicationIDs = (1...applicationCount).map { "app-\($0)" }
+            let resources = applicationIDs.map { ["uuid": $0, "name": $0, "type": "application"] }
+            let resourcesData = try! JSONSerialization.data(withJSONObject: resources)
+            fixtureTransport.set("/api/v1/resources", json: String(data: resourcesData, encoding: .utf8)!)
+            fixtureTransport.set("/api/v1/deployments", json: "[]")
+            for id in applicationIDs {
+                fixtureTransport.set("/api/v1/deployments/applications/\(id)", json: #"{"count":0,"deployments":[]}"#)
+            }
+            let countClient = CoolifyDeploymentAPIClient(connection: connection, transport: fixtureTransport)
+            do {
+                let initial = try await countClient.collect(token: "fixture-token", knownActiveDeployments: [])
+                let cached = try await countClient.collect(
+                    token: "fixture-token",
+                    knownActiveDeployments: [],
+                    cachedApplicationUUIDs: initial.applicationUUIDs
+                )
+                let cyclesPerDay = 86_400 / connection.pollingIntervalSeconds
+                let discoveryRefreshesPerDay = 86_400 / Int(CoolifyConnectionMonitor.applicationDiscoveryRefreshInterval)
+                let baselineDailyRequests = (applicationCount + 2) * cyclesPerDay
+                let cachedDailyRequests = (applicationCount + 1) * cyclesPerDay + discoveryRefreshesPerDay
+                expect(initial.requestCount == applicationCount + 2, "Coolify fixture measures initial 2 + application-count polling for \(applicationCount) applications")
+                expect(cached.requestCount == applicationCount + 1, "Coolify fixture measures cached 1 + application-count polling for \(applicationCount) applications")
+                expect(baselineDailyRequests == (applicationCount + 2) * 8_640, "Coolify baseline daily request estimate uses the configured 10-second cadence")
+                expect(cachedDailyRequests == (applicationCount + 1) * 8_640 + 1_440, "Coolify cached daily request estimate uses 60-second resource discovery")
+                print("Coolify \(applicationCount) apps: \(initial.requestCount) initial GETs → \(cached.requestCount) cached GETs / poll; \(baselineDailyRequests) → \(cachedDailyRequests) GETs / idle day")
+            } catch {
+                expect(false, "Coolify request-count fixture runs for \(applicationCount) apps: \(error)")
+            }
+        }
+
+        do {
+            let terminalTransport = FixtureExternalRequestTransport()
+            terminalTransport.set("/api/v1/resources", json: #"[{"uuid":"app-1","type":"application"}]"#)
+            terminalTransport.set("/api/v1/deployments", json: "[]")
+            terminalTransport.set("/api/v1/deployments/applications/app-1", json: #"{"count":0,"deployments":[]}"#)
+            terminalTransport.set("/api/v1/deployments/vanished", json: #"{"deployment_uuid":"vanished","application_id":"10","status":"finished","created_at":"2023-11-14T22:13:30Z"}"#)
+            let knownActive = CoolifyTrackedDeployment(
+                id: "vanished",
+                applicationUUID: "app-1",
+                lifecycle: .running,
+                failureAcknowledged: false,
+                createdAt: baselineTime,
+                lastObservedAt: baselineTime
+            )
+            let confirmed = try await CoolifyDeploymentAPIClient(connection: connection, transport: terminalTransport).collect(
+                token: "fixture-token",
+                knownActiveDeployments: [knownActive],
+                cachedApplicationUUIDs: ["app-1"]
+            )
+            expect(confirmed.requestCount == 3 && confirmed.deployments.first(where: { $0.deploymentID == "vanished" })?.lifecycle == .succeeded, "disappeared active deployment receives an explicit terminal detail lookup")
+
+            let removedApplicationTransport = FixtureExternalRequestTransport()
+            removedApplicationTransport.set("/api/v1/resources", json: #"[{"uuid":"app-1","type":"application"}]"#)
+            removedApplicationTransport.set("/api/v1/deployments", json: "[]")
+            removedApplicationTransport.set("/api/v1/deployments/applications/missing-app", json: #"{"message":"Not found"}"#, statusCode: 404)
+            removedApplicationTransport.set("/api/v1/deployments/applications/app-1", json: #"{"count":0,"deployments":[]}"#)
+            let refreshed = try await CoolifyDeploymentAPIClient(connection: connection, transport: removedApplicationTransport).collect(
+                token: "fixture-token",
+                knownActiveDeployments: [],
+                cachedApplicationUUIDs: ["missing-app"]
+            )
+            expect(refreshed.didRefreshApplicationDiscovery && refreshed.applicationUUIDs == ["app-1"], "cached application 404 refreshes discovery and recovers in the same poll")
+            expect(refreshed.requestCount == 5 && removedApplicationTransport.requests.count == 5, "application cache recovery counts and bounds its retry requests")
+        } catch {
+            expect(false, "Coolify terminal confirmation and stale discovery fixtures run: \(error)")
         }
 
         var oldFailure = CoolifyPersistedConnectionState()
@@ -686,6 +853,32 @@ struct Stage2Checks {
         ], at: baselineTime.addingTimeInterval(2))
         expect(oldFailure.snapshot(health: .fresh).unknownDeploymentCount == 1, "unmapped terminal status remains visibly unknown")
         expect(oldFailure.snapshot(health: .stale).visualState(now: baselineTime.addingTimeInterval(3)) == .stale, "stale provider data remains distinguishable from confirmed idle")
+
+        let persistenceBenchmarkRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ShortDock-Coolify-Persistence-Benchmark-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: persistenceBenchmarkRoot) }
+        do {
+            var largeState = CoolifyPersistedConnectionState()
+            largeState.apply((0..<341).map { index in
+                CoolifyDeploymentObservation(
+                    deploymentID: "benchmark-\(index)",
+                    applicationUUID: "app-\(index % 10)",
+                    lifecycle: .succeeded,
+                    createdAt: baselineTime.addingTimeInterval(TimeInterval(index))
+                )
+            }, at: baselineTime)
+            let stateStore = CoolifyStateStore(rootURL: persistenceBenchmarkRoot)
+            let wallStart = ProcessInfo.processInfo.systemUptime
+            let cpuStart = processCPUTime()
+            for _ in 0..<10 {
+                try stateStore.save(largeState, connectionID: "benchmark-connection")
+            }
+            let wallMilliseconds = (ProcessInfo.processInfo.systemUptime - wallStart) * 1_000
+            let cpuMilliseconds = (processCPUTime() - cpuStart) * 1_000
+            print(String(format: "Coolify persistence fixture: 341 deployments · %.2f ms wall / %.2f ms CPU per atomic save", wallMilliseconds / 10, cpuMilliseconds / 10))
+        } catch {
+            expect(false, "Coolify deployment state persistence benchmark runs: \(error)")
+        }
 
         let persistenceRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("ShortDock-Coolify-Acknowledgment-\(UUID().uuidString)", isDirectory: true)
@@ -780,15 +973,16 @@ struct Stage2Checks {
             try await Task.sleep(nanoseconds: 60_000_000)
             expect(monitor.pollCount == 2 && monitor.snapshot.health == .fresh, "device reconnection immediately refreshes the persisted Coolify state")
             monitor.setEnabled(false)
-            transport.set("/api/v1/resources", json: #"{"message":"Unavailable"}"#, statusCode: 503)
+            transport.set("/api/v1/deployments", json: #"{"message":"Unavailable"}"#, statusCode: 503)
             monitor.setEnabled(true)
             try await Task.sleep(nanoseconds: 25_000_000)
             expect(monitor.pollCount == 2 && monitor.summary.health == .stale, "Coolify network outage retains the last confirmed state as stale")
             monitor.setEnabled(false)
-            transport.set("/api/v1/resources", json: #"[{"uuid":"app-1","name":"API","type":"application"}]"#)
+            transport.set("/api/v1/deployments", json: "[]")
             monitor.setEnabled(true)
             try await Task.sleep(nanoseconds: 60_000_000)
             expect(monitor.pollCount == 3 && monitor.snapshot.health == .fresh, "Coolify polling recovers after connectivity returns")
+            expect(monitor.requestCount == 7, "Coolify polling request totals include three initial and two cached successful polls")
             let measuredCPUStart = processCPUTime()
             let renderStart = ProcessInfo.processInfo.systemUptime
             for _ in 0..<100 {
@@ -832,7 +1026,7 @@ struct Stage2Checks {
             }
             expect(lcdFrameChanges == 1, "steady Coolify data avoids redundant LCD writes across ten polls")
             expect(renderElapsed < 5, "100 Coolify 64 × 64 frames render within a bounded fixture interval")
-            print(String(format: "Coolify fixtures: %d GETs / successful poll · %.2f ms provider wall time · 100-frame render %.3f ms each / %.2f ms CPU · %d LCD frames / 10 unchanged polls · peak RSS %.1f MB", 3, monitor.summary.lastPollMilliseconds ?? 0, renderElapsed * 10, renderCPU, lcdFrameChanges, peakResidentSetMegabytes()))
+            print(String(format: "Coolify fixtures: 3 initial / 2 cached GETs per successful poll · %.2f ms provider wall time · 100-frame render %.3f ms each / %.2f ms CPU · %d LCD frames / 10 unchanged polls · peak RSS %.1f MB", monitor.summary.lastPollMilliseconds ?? 0, renderElapsed * 10, renderCPU, lcdFrameChanges, peakResidentSetMegabytes()))
 
             monitor.setEnabled(false)
             expect(transport.maximumConcurrentRequests == 1, "reconnect and recovery never overlap requests for one connection")

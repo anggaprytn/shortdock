@@ -45,6 +45,8 @@ struct PortableBackupPreview: Identifiable {
     let preferences: PortableAppPreferences
     let agentRadarSessionCount: Int?
     let externalConnectionCount: Int
+    let coolifyTrackedDeploymentCount: Int
+    let coolifyUnacknowledgedFailureCount: Int
 
     var artworkCount: Int { profiles.reduce(0) { $0 + $1.artworkCount } }
     var shellCommandCount: Int { profiles.reduce(0) { $0 + $1.shellCommandCount } }
@@ -253,6 +255,14 @@ enum PortableBackupArchive {
             } else {
                 externalConnectionCount = 0
             }
+            let deploymentStateURL = staging.appendingPathComponent("CoolifyDeployments.json")
+            let deploymentStates: [String: CoolifyPersistedConnectionState]
+            if fileManager.fileExists(atPath: deploymentStateURL.path) {
+                deploymentStates = try CoolifyStateStore.decodeArchive(Data(contentsOf: deploymentStateURL))
+            } else {
+                deploymentStates = [:]
+            }
+            let trackedDeployments = deploymentStates.values.flatMap { $0.deployments.values }
             let profilesDirectory = staging.appendingPathComponent("Profiles", isDirectory: true)
             guard fileManager.fileExists(atPath: profilesDirectory.path) else {
                 throw PortableBackupError.invalidArchive("the Profiles directory is missing")
@@ -271,7 +281,11 @@ enum PortableBackupArchive {
                 profiles: summaries,
                 preferences: preferences,
                 agentRadarSessionCount: agentRadarSessionCount,
-                externalConnectionCount: externalConnectionCount
+                externalConnectionCount: externalConnectionCount,
+                coolifyTrackedDeploymentCount: trackedDeployments.count,
+                coolifyUnacknowledgedFailureCount: trackedDeployments.filter {
+                    $0.lifecycle == .failed && !$0.failureAcknowledged
+                }.count
             )
             return PortableBackupInspection(preview: preview, preferences: preferences, stagingDirectoryURL: staging)
         } catch {
