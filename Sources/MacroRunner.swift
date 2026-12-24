@@ -33,6 +33,7 @@ enum ShortcutParser {
         guard let keyCode = keyCodes[text] else { return nil }
         return ParsedShortcut(keyCode: keyCode, flags: flags)
     }
+
 }
 
 @MainActor
@@ -42,6 +43,8 @@ final class MacroRunner {
 
     private let shellCommands = ShellCommandRunner()
     private let spotifyPlaybackQueue = DispatchQueue(label: "local.shortdock.spotify-playback", qos: .userInitiated)
+    private let workspaceNavigationQueue = DispatchQueue(label: "local.shortdock.workspace-navigation", qos: .userInitiated)
+    private let workspaceNavigationSlots = DispatchSemaphore(value: 8)
     private var activeShellCommandID: UUID?
 
     deinit {
@@ -106,6 +109,10 @@ final class MacroRunner {
                 onDispatch(false)
                 return
             }
+            if let script = PadProfile.workspaceNavigationAppleScriptSource(from: command) {
+                runWorkspaceNavigation(script, onDispatch: onDispatch)
+                return
+            }
             let timeout = TimeInterval(control.shellTimeoutSeconds ?? 60)
             let runID = UUID()
             guard shellCommands.start(command: command, timeout: timeout, completion: { [weak self] result in
@@ -130,6 +137,47 @@ final class MacroRunner {
             onShellRunningChanged?(true)
             onStatus?("Running command · stops after \(Int(timeout)) seconds")
             onDispatch(true)
+        }
+    }
+
+    private func runWorkspaceNavigation(_ source: String, onDispatch: @escaping (Bool) -> Void) {
+        guard workspaceNavigationSlots.wait(timeout: .now()) == .success else {
+            onStatus?("Workspace navigation queue full · wait for pending actions to finish")
+            onDispatch(false)
+            return
+        }
+
+        workspaceNavigationQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.workspaceNavigationSlots.signal() }
+
+            let message: String
+            let succeeded: Bool
+            if let appleScript = NSAppleScript(source: source) {
+                var errorInfo: NSDictionary?
+                _ = appleScript.executeAndReturnError(&errorInfo)
+                if errorInfo == nil {
+                    message = "System Events accepted the workspace command"
+                    succeeded = true
+                } else {
+                    let detail = errorInfo?.description ?? "AppleScript returned no details"
+                    if detail.localizedCaseInsensitiveContains("not authorized") || detail.contains("-1743") {
+                        message = "Allow ShortDock to control System Events in System Settings → Privacy & Security → Automation."
+                    } else {
+                        message = "Workspace navigation failed · \(detail)"
+                    }
+                    succeeded = false
+                }
+            } else {
+                message = "Could not compile the workspace navigation AppleScript"
+                succeeded = false
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onStatus?(message)
+                onDispatch(succeeded)
+            }
         }
     }
 

@@ -52,11 +52,11 @@ SSD utilization is the percentage of total blocks unavailable to unprivileged pr
 ```sh
 git clone https://github.com/anggaprytn/shortdock.git
 cd shortdock
-zsh ./build-app.sh "$HOME/Applications/ShortDock.app"
+zsh ./build-app.sh
 open "$HOME/Applications/ShortDock.app"
 ```
 
-`~/Applications/ShortDock.app` is the canonical daily application. Running `build-app.sh` without a path writes a temporary build to `build/artifacts/ShortDock.app`; development and verification copies belong under `build/`, not in the installed app location.
+`~/Applications/ShortDock.app` is the canonical daily application. Running `build-app.sh` without a path prepares that bundle. Development and verification copies belong under `build/`, not in the installed app location.
 
 ShortDock stays active in the menu bar when its window closes. Keyboard shortcut actions require keyboard event-posting access through **System Settings → Privacy & Security → Accessibility**. Spotify playback actions use Spotify's AppleScript commands and may request Automation access to Spotify. System volume and mute use Core Audio directly. Shell actions run in `/bin/zsh` as your macOS user, with a configurable timeout and cancellation.
 

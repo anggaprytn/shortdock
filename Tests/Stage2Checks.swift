@@ -104,6 +104,8 @@ struct Stage2Checks {
         testThreePageProfileMigration()
         testPageSpecificAndGlobalControls()
         testRotaryPresetsAndCustomization()
+        testWorkspaceNavigationMigration()
+        testWorkspaceNavigationCommandMappings()
         testSpotifyPlaybackScripts()
         testSystemVolumeControlMath()
         testSystemVolumeFeedback()
@@ -274,9 +276,9 @@ struct Stage2Checks {
             expect(profile.control("knob2CW").systemMediaKey == .volumeUp, "System Volume CW maps to Core Audio volume up")
 
             profile.applyRotaryPreset(.workspaceNavigation, toKnob: 3)
-            expect(profile.control("knob3CCW").shortcut == "⌃←", "Workspace Navigation CCW uses previous desktop shortcut")
-            expect(profile.control("knob3Press").shortcut == "⌃↑", "Workspace Navigation press uses Mission Control shortcut")
-            expect(profile.control("knob3CW").shortcut == "⌃→", "Workspace Navigation CW uses next desktop shortcut")
+            expect(profile.control("knob3CCW").action == .shellCommand && profile.control("knob3CCW").shellCommand == PadProfile.workspaceNavigationShellCommand(for: "CCW"), "Workspace Navigation CCW uses the validated previous Space command")
+            expect(profile.control("knob3Press").action == .shellCommand && profile.control("knob3Press").shellCommand == PadProfile.workspaceNavigationShellCommand(for: "Press"), "Workspace Navigation press uses the validated Mission Control command")
+            expect(profile.control("knob3CW").action == .shellCommand && profile.control("knob3CW").shellCommand == PadProfile.workspaceNavigationShellCommand(for: "CW"), "Workspace Navigation CW uses the validated next Space command")
 
             let encoded = try JSONEncoder().encode(profile)
             var roundTrip = try JSONDecoder().decode(PadProfile.self, from: encoded)
@@ -319,6 +321,60 @@ struct Stage2Checks {
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
         print(String(format: "Core Audio rotary math: 10,000 ordered detents in %.3f ms", elapsed))
         expect(scalar == 0, "continuous volume detents remain ordered and bounded")
+    }
+
+    private static func testWorkspaceNavigationCommandMappings() {
+        let actions: [(String, String, String)] = [
+            ("CCW", "osascript -e 'tell application \"System Events\" to key code 123 using control down'", "tell application \"System Events\" to key code 123 using control down"),
+            ("Press", "osascript -e 'tell application \"System Events\" to key code 126 using control down'", "tell application \"System Events\" to key code 126 using control down"),
+            ("CW", "osascript -e 'tell application \"System Events\" to key code 124 using control down'", "tell application \"System Events\" to key code 124 using control down"),
+        ]
+        for (direction, expectedCommand, expectedSource) in actions {
+            let command = PadProfile.workspaceNavigationShellCommand(for: direction)
+            expect(command == expectedCommand, "Workspace Navigation \(direction) stores the validated osascript command")
+            expect(command.flatMap { PadProfile.workspaceNavigationAppleScriptSource(from: $0) } == expectedSource, "Workspace Navigation \(direction) routes the exact built-in command to System Events")
+        }
+        expect(PadProfile.workspaceNavigationShellCommand(for: "unknown") == nil, "unknown workspace directions do not produce commands")
+
+        if let generic = ShortcutParser.parse("⌘K") {
+            expect(generic.keyCode == 40 && generic.flags == .maskCommand, "generic keyboard shortcut parsing remains available")
+        } else {
+            expect(false, "generic keyboard shortcuts still parse")
+        }
+    }
+
+    private static func testWorkspaceNavigationMigration() {
+        let legacy = Data(#"{"name":"Legacy","brightness":40,"controls":{"knob1CCW":{"id":"knob1CCW","action":"shortcut","shortcut":"⌘←"},"knob2CW":{"id":"knob2CW","action":"shellCommand","shellCommand":"echo preserve"},"knob3CCW":{"id":"knob3CCW","action":"shortcut","shortcut":"⌃←"},"knob3Press":{"id":"knob3Press","action":"shortcut","shortcut":"⌃↑"},"knob3CW":{"id":"knob3CW","action":"shortcut","shortcut":"⌃→"}},"rotaryPresets":{"knob1":"custom","knob2":"custom","knob3":"workspaceNavigation"}}"#.utf8)
+        do {
+            var profile = try JSONDecoder().decode(PadProfile.self, from: legacy)
+            expect(profile.migrateWorkspaceNavigationPresetMappings(), "legacy Workspace Navigation shortcuts migrate")
+            expect(profile.rotaryPreset(forKnob: 3) == .workspaceNavigation, "migrated preset remains Workspace Navigation")
+            expect(profile.rotaryPreset(forKnob: 1) == .custom, "unrelated custom rotary preset remains unchanged")
+            expect(profile.control("knob1CCW").shortcut == "⌘←", "unrelated custom shortcut remains unchanged")
+            expect(profile.control("knob2CW").shellCommand == "echo preserve", "unrelated custom shell action remains unchanged")
+            for (direction, expectedSource) in [
+                ("CCW", "tell application \"System Events\" to key code 123 using control down"),
+                ("Press", "tell application \"System Events\" to key code 126 using control down"),
+                ("CW", "tell application \"System Events\" to key code 124 using control down"),
+            ] {
+                let control = profile.control("knob3\(direction)")
+                expect(control.action == .shellCommand, "migrated Workspace Navigation \(direction) uses shell command execution")
+                expect(PadProfile.workspaceNavigationAppleScriptSource(from: control.shellCommand) == expectedSource, "migrated Workspace Navigation \(direction) stores the validated command")
+            }
+            expect(!profile.migrateWorkspaceNavigationPresetMappings(), "Workspace Navigation migration is idempotent")
+
+            var partial = PadProfile.starter()
+            partial.setRotaryPreset(.workspaceNavigation, forKnob: 3)
+            partial.setControl(ControlProfile(id: "knob3CCW", action: .shortcut, shortcut: "⌃←"))
+            partial.setControl(ControlProfile(id: "knob3Press", action: .shortcut, shortcut: "⌃↑"))
+            partial.setControl(ControlProfile(id: "knob3CW", action: .shellCommand, shellCommand: "echo keep custom CW"))
+            partial.setRotaryPreset(.workspaceNavigation, forKnob: 3)
+            expect(partial.migrateWorkspaceNavigationPresetMappings(), "matching directions migrate from a partly customized preset")
+            expect(partial.control("knob3CW").shellCommand == "echo keep custom CW", "custom Workspace Navigation direction is not overwritten")
+            expect(partial.rotaryPreset(forKnob: 3) == .custom, "partly customized migrated preset is labelled Custom")
+        } catch {
+            expect(false, "Workspace Navigation preset migration: \(error)")
+        }
     }
 
     @MainActor

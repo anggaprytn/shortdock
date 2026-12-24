@@ -348,6 +348,12 @@ struct PadPage: Codable, Equatable, Identifiable {
 }
 
 struct PadProfile: Codable, Equatable, Identifiable {
+    private static let workspaceNavigationScripts: [String: String] = [
+        "CCW": "tell application \"System Events\" to key code 123 using control down",
+        "Press": "tell application \"System Events\" to key code 126 using control down",
+        "CW": "tell application \"System Events\" to key code 124 using control down",
+    ]
+
     var name: String
     var brightness: Int
     var controls: [String: ControlProfile]
@@ -429,6 +435,48 @@ struct PadProfile: Codable, Equatable, Identifiable {
             rotaryPresets: rotaryPresets,
             systemVolumeFeedback: systemVolumeFeedback
         )
+    }
+
+    static func workspaceNavigationShellCommand(for direction: String) -> String? {
+        guard let script = workspaceNavigationScripts[direction] else { return nil }
+        return "osascript -e '\(script)'"
+    }
+
+    static func workspaceNavigationAppleScriptSource(from shellCommand: String) -> String? {
+        workspaceNavigationScripts.first { workspaceNavigationShellCommand(for: $0.key) == shellCommand }?.value
+    }
+
+    @discardableResult
+    mutating func migrateWorkspaceNavigationPresetMappings() -> Bool {
+        let legacyShortcuts = ["CCW": "⌃←", "Press": "⌃↑", "CW": "⌃→"]
+        var changed = false
+
+        for knob in 1...3 where rotaryPreset(forKnob: knob) == .workspaceNavigation {
+            for (direction, shortcut) in legacyShortcuts {
+                let id = "knob\(knob)\(direction)"
+                guard var control = controls[id],
+                      control.action == .shortcut,
+                      control.shortcut == shortcut,
+                      let command = Self.workspaceNavigationShellCommand(for: direction) else { continue }
+                control.action = .shellCommand
+                control.shellCommand = command
+                controls[id] = control
+                changed = true
+            }
+
+            let mappingsMigrated = legacyShortcuts.keys.allSatisfy { direction in
+                let control = self.control("knob\(knob)\(direction)")
+                guard let expectedCommand = Self.workspaceNavigationShellCommand(for: direction) else { return false }
+                return control.action == .shellCommand
+                    && control.shellCommand == expectedCommand
+            }
+            if !mappingsMigrated {
+                rotaryPresets[Self.rotaryPresetKey(for: knob)] = .custom
+                changed = true
+            }
+        }
+
+        return changed
     }
 
     func encode(to encoder: Encoder) throws {
@@ -544,9 +592,9 @@ struct PadProfile: Codable, Equatable, Identifiable {
             ]
         case .workspaceNavigation:
             mappings = [
-                ("CCW", .shortcut, "⌃←", nil),
-                ("Press", .shortcut, "⌃↑", nil),
-                ("CW", .shortcut, "⌃→", nil),
+                ("CCW", .shellCommand, nil, nil),
+                ("Press", .shellCommand, nil, nil),
+                ("CW", .shellCommand, nil, nil),
             ]
         }
 
@@ -556,6 +604,10 @@ struct PadProfile: Codable, Equatable, Identifiable {
             control.action = action
             if let shortcut { control.shortcut = shortcut }
             if let mediaKey { control.systemMediaKey = mediaKey }
+            if preset == .workspaceNavigation,
+               let shellCommand = Self.workspaceNavigationShellCommand(for: direction) {
+                control.shellCommand = shellCommand
+            }
             setControl(control)
         }
         setRotaryPreset(preset, forKnob: knob)
@@ -617,8 +669,11 @@ final class ProfileStore {
 
     func load(named name: String) -> PadProfile? {
         guard let data = try? Data(contentsOf: profileURL(for: name)),
-              let profile = try? JSONDecoder().decode(PadProfile.self, from: data) else {
+              var profile = try? JSONDecoder().decode(PadProfile.self, from: data) else {
             return nil
+        }
+        if profile.migrateWorkspaceNavigationPresetMappings() {
+            try? save(profile)
         }
         return profile
     }

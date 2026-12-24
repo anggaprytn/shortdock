@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_PATH="${1:-$ROOT_DIR/build/artifacts/ShortDock.app}"
+APP_PATH="${1:-$HOME/Applications/ShortDock.app}"
 if [[ "$APP_PATH" != /* ]]; then
   APP_PATH="$ROOT_DIR/$APP_PATH"
 fi
