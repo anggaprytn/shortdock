@@ -49,12 +49,6 @@ enum KeyArtRenderer {
         context.setFillColor(NSColor(calibratedRed: 0.10, green: 0.15, blue: 0.22, alpha: 1).cgColor)
         context.fill(CGRect(x: 0, y: 0, width: side, height: side))
 
-        // The N3 family expects configured source artwork rotated by 90 degrees.
-        context.saveGState()
-        context.translateBy(x: CGFloat(side) / 2, y: CGFloat(side) / 2)
-        context.rotate(by: .pi / 2)
-        context.translateBy(x: -CGFloat(side) / 2, y: -CGFloat(side) / 2)
-
         if let iconURL, let image = NSImage(contentsOf: iconURL) {
             image.draw(in: CGRect(x: 0, y: 0, width: side, height: side), from: .zero, operation: .sourceOver, fraction: 1)
         } else {
@@ -69,7 +63,6 @@ enum KeyArtRenderer {
             text.draw(at: CGPoint(x: (CGFloat(side) - textSize.width) / 2, y: (CGFloat(side) - textSize.height) / 2))
         }
 
-        context.restoreGState()
         NSGraphicsContext.restoreGraphicsState()
         return bitmap
     }

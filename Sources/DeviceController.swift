@@ -205,7 +205,6 @@ final class DeviceController: ObservableObject {
     func uploadArtwork(
         _ bitmap: NSBitmapImageRep,
         to key: Int,
-        sourceKind: LCDArtworkSourceKind,
         updatesStatus: Bool = true,
         completion: (@MainActor (Bool) -> Void)? = nil
     ) -> Bool {
@@ -214,7 +213,7 @@ final class DeviceController: ObservableObject {
             if updatesStatus { status = "Connect the device before uploading an icon" }
             return false
         }
-        guard let data = makeDeviceJPEG(from: bitmap, sourceKind: sourceKind), data.count <= 65_535 else {
+        guard let data = makeDeviceJPEG(from: bitmap), data.count <= 65_535 else {
             if updatesStatus { status = "Could not prepare a 64 × 64 JPEG for key \(key)" }
             return false
         }
@@ -266,7 +265,7 @@ final class DeviceController: ObservableObject {
         var reportBatches: [[[UInt8]]] = []
         reportBatches.reserveCapacity(6)
         for upload in uploads.sorted(by: { $0.key < $1.key }) {
-            guard let data = makeDeviceJPEG(from: upload.bitmap, sourceKind: upload.sourceKind), data.count <= 65_535 else {
+            guard let data = makeDeviceJPEG(from: upload.bitmap), data.count <= 65_535 else {
                 status = "Could not prepare key art for key \(upload.key)"
                 return false
             }
@@ -304,8 +303,8 @@ final class DeviceController: ObservableObject {
         return true
     }
 
-    private func makeDeviceJPEG(from bitmap: NSBitmapImageRep, sourceKind: LCDArtworkSourceKind) -> Data? {
-        LCDArtworkPipeline.makeDeviceJPEG(from: bitmap, sourceKind: sourceKind)
+    private func makeDeviceJPEG(from bitmap: NSBitmapImageRep) -> Data? {
+        LCDArtworkPipeline.makeDeviceJPEG(from: bitmap)
     }
 
     fileprivate func attach(_ device: IOHIDDevice) {
@@ -497,7 +496,6 @@ final class DeviceController: ObservableObject {
 struct LCDArtworkUpload {
     let key: Int
     let bitmap: NSBitmapImageRep
-    let sourceKind: LCDArtworkSourceKind
 }
 
 private func deviceMatched(_ context: UnsafeMutableRawPointer?, _ result: IOReturn, _ sender: UnsafeMutableRawPointer?, _ device: IOHIDDevice) {

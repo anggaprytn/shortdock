@@ -422,12 +422,6 @@ enum AgentRadarRenderer {
         context.setFillColor(NSColor.black.cgColor)
         context.fill(CGRect(x: 0, y: 0, width: side, height: side))
 
-        // This is the preview's LCD raster. JPEG preparation must preserve it.
-        context.saveGState()
-        context.translateBy(x: CGFloat(side) / 2, y: CGFloat(side) / 2)
-        context.rotate(by: .pi / 2)
-        context.translateBy(x: -CGFloat(side) / 2, y: -CGFloat(side) / 2)
-
         for (index, dot) in frame.slots.enumerated() {
             guard let dot else { continue }
             let row = index / 3
@@ -446,7 +440,6 @@ enum AgentRadarRenderer {
             ))
         }
 
-        context.restoreGState()
         NSGraphicsContext.restoreGraphicsState()
         return bitmap
     }

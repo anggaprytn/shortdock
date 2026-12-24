@@ -1192,7 +1192,7 @@ struct Stage2Checks {
             artworkData: latest.artworkData
         )
         if let playingBitmap = SpotifyNowPlayingArtworkRenderer.render(playingSnapshot),
-           let playingJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: playingBitmap, sourceKind: .liveTile) {
+           let playingJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: playingBitmap) {
             let pausedSnapshot = SpotifyNowPlayingSnapshot(
                 state: .paused,
                 trackID: latest.trackID,
@@ -1245,8 +1245,8 @@ struct Stage2Checks {
                 }
             }
 
-            let pausedJPEG = pausedBitmap.flatMap { LCDArtworkPipeline.makeDeviceJPEG(from: $0, sourceKind: .liveTile) }
-            let fallbackJPEG = fallbackBitmap.flatMap { LCDArtworkPipeline.makeDeviceJPEG(from: $0, sourceKind: .configured) }
+            let pausedJPEG = pausedBitmap.flatMap { LCDArtworkPipeline.makeDeviceJPEG(from: $0) }
+            let fallbackJPEG = fallbackBitmap.flatMap { LCDArtworkPipeline.makeDeviceJPEG(from: $0) }
             var changedFrames = 0
             var previousFrame: Data?
             for frame in [playingJPEG, playingJPEG, playingJPEG, pausedJPEG, pausedJPEG, fallbackJPEG, fallbackJPEG].compactMap({ $0 }) {
@@ -2350,21 +2350,17 @@ struct Stage2Checks {
 
     private static func testArtworkOrientationThroughJPEGPipeline() {
         guard let source = asymmetricArtworkFixture(),
-              let radarJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: source, sourceKind: .agentRadar),
-              let radarDecoded = NSBitmapImageRep(data: radarJPEG),
-              let liveTileJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: source, sourceKind: .liveTile),
-              let liveTileDecoded = NSBitmapImageRep(data: liveTileJPEG) else {
+              let previewBitmap = LCDArtworkPipeline.previewImage(from: source)
+                .representations.compactMap({ $0 as? NSBitmapImageRep }).first else {
             expect(false, "asymmetric artwork passes through the N3 JPEG pipeline")
             return
         }
 
-        // The panel rotates the dynamic output counterclockwise. The JPEG
-        // raster therefore needs the inverse clockwise corner order.
-        expectColor(radarDecoded, x: 8, y: 8, red: false, green: false, blue: true, "Agent Radar clockwise correction moves blue to top-left")
-        expectColor(radarDecoded, x: 55, y: 8, red: true, green: false, blue: false, "Agent Radar clockwise correction moves red to top-right")
-        expectColor(radarDecoded, x: 8, y: 55, red: true, green: true, blue: false, "Agent Radar clockwise correction moves yellow to bottom-left")
-        expectColor(radarDecoded, x: 55, y: 55, red: false, green: true, blue: false, "Agent Radar clockwise correction moves green to bottom-right")
-        expectColor(liveTileDecoded, x: 8, y: 8, red: false, green: false, blue: true, "Live Tile uses the existing dynamic clockwise orientation correction")
+        expectColor(previewBitmap, x: 8, y: 8, red: true, green: false, blue: false, "software preview preserves canonical top-left")
+        expectColor(previewBitmap, x: 55, y: 8, red: false, green: true, blue: false, "software preview preserves canonical top-right")
+        expectColor(previewBitmap, x: 8, y: 55, red: false, green: false, blue: true, "software preview preserves canonical bottom-left")
+        expectColor(previewBitmap, x: 55, y: 55, red: true, green: true, blue: false, "software preview preserves canonical bottom-right")
+        expectN3DeviceOrientation(source, named: "asymmetric static artwork")
 
         let fixtureDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ShortDock-orientation-\(UUID().uuidString)", isDirectory: true)
@@ -2374,23 +2370,213 @@ struct Stage2Checks {
               let png = source.representation(using: .png, properties: [:]),
               (try? png.write(to: iconURL, options: .atomic)) != nil,
               let configuredBitmap = KeyArtRenderer.makeBitmap(title: "", iconURL: iconURL),
-              let configuredJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: configuredBitmap, sourceKind: .configured),
-              let configuredDecoded = NSBitmapImageRep(data: configuredJPEG) else {
-            expect(false, "configured artwork passes through family transform, adapter correction, and JPEG")
+              configuredBitmap.pixelsWide == 64,
+              configuredBitmap.pixelsHigh == 64 else {
+            expect(false, "configured artwork stays canonical until the shared device JPEG boundary")
             return
         }
 
-        // Preserve the existing configured-art path: its family renderer and
-        // N3 adapter correction still map the asymmetric source this way.
-        expectColor(configuredDecoded, x: 8, y: 8, red: false, green: false, blue: true, "configured top-left follows N3 orientation")
-        expectColor(configuredDecoded, x: 55, y: 8, red: true, green: false, blue: false, "configured top-right follows N3 orientation")
-        expectColor(configuredDecoded, x: 8, y: 55, red: true, green: true, blue: false, "configured bottom-left follows N3 orientation")
-        expectColor(configuredDecoded, x: 55, y: 55, red: false, green: true, blue: false, "configured bottom-right follows N3 orientation")
+        expectColor(configuredBitmap, x: 8, y: 8, red: true, green: false, blue: false, "configured renderer keeps canonical top-left for software preview")
+        expectColor(configuredBitmap, x: 55, y: 8, red: false, green: true, blue: false, "configured renderer keeps canonical top-right for software preview")
+        expectColor(configuredBitmap, x: 8, y: 55, red: false, green: false, blue: true, "configured renderer keeps canonical bottom-left for software preview")
+        expectColor(configuredBitmap, x: 55, y: 55, red: true, green: true, blue: false, "configured renderer keeps canonical bottom-right for software preview")
+        expectN3DeviceOrientation(configuredBitmap, named: "configured static artwork")
+
+        let idleSnapshot = CoolifyRadarSnapshot(
+            activeDeploymentCount: 0,
+            unacknowledgedFailureCount: 0,
+            unknownDeploymentCount: 0,
+            recentSuccessUntil: nil,
+            lastSuccessfulSync: Date(),
+            health: .fresh
+        )
+        expect(CoolifyDeploymentRadarRenderer.makeBitmap(snapshot: idleSnapshot) == nil, "Coolify idle fallback uses original configured canonical artwork")
+        let idlePreview = LCDArtworkPipeline.previewImage(from: configuredBitmap)
+        guard let idlePreviewBitmap = idlePreview.representations.compactMap({ $0 as? NSBitmapImageRep }).first else {
+            expect(false, "Coolify idle preview and device output share one canonical source")
+            return
+        }
+        expectColor(idlePreviewBitmap, x: 8, y: 8, red: true, green: false, blue: false, "Coolify idle software preview keeps canonical logo orientation")
+        expectN3DeviceOrientation(configuredBitmap, named: "Coolify idle fallback")
+
+        let deploying = CoolifyRadarSnapshot(
+            activeDeploymentCount: 2,
+            unacknowledgedFailureCount: 0,
+            unknownDeploymentCount: 0,
+            recentSuccessUntil: nil,
+            lastSuccessfulSync: Date(),
+            health: .fresh
+        )
+        let success = CoolifyRadarSnapshot(
+            activeDeploymentCount: 0,
+            unacknowledgedFailureCount: 0,
+            unknownDeploymentCount: 0,
+            recentSuccessUntil: Date().addingTimeInterval(5),
+            lastSuccessfulSync: Date(),
+            health: .fresh
+        )
+        let failed = CoolifyRadarSnapshot(
+            activeDeploymentCount: 0,
+            unacknowledgedFailureCount: 3,
+            unknownDeploymentCount: 0,
+            recentSuccessUntil: nil,
+            lastSuccessfulSync: Date(),
+            health: .fresh
+        )
+        let unavailable = CoolifyRadarSnapshot(
+            activeDeploymentCount: 0,
+            unacknowledgedFailureCount: 0,
+            unknownDeploymentCount: 0,
+            recentSuccessUntil: nil,
+            lastSuccessfulSync: nil,
+            health: .unavailable
+        )
+        let stale = CoolifyRadarSnapshot(
+            activeDeploymentCount: 0,
+            unacknowledgedFailureCount: 0,
+            unknownDeploymentCount: 0,
+            recentSuccessUntil: nil,
+            lastSuccessfulSync: Date().addingTimeInterval(-120),
+            health: .stale
+        )
+        let coolifyStates: [(String, CoolifyRadarSnapshot)] = [
+            ("Coolify deploying", deploying),
+            ("Coolify success", success),
+            ("Coolify failed", failed),
+            ("Coolify unavailable", unavailable),
+            ("Coolify stale", stale),
+        ]
+        for (name, snapshot) in coolifyStates {
+            if let bitmap = CoolifyDeploymentRadarRenderer.makeBitmap(snapshot: snapshot) {
+                expectN3DeviceOrientation(bitmap, named: name)
+            } else {
+                expect(false, "\(name) artwork reaches the common N3 rendering boundary")
+            }
+        }
+
+        if let bitmap = AgentRadarRenderer.makeBitmap(frame: AgentRadarRenderer.benchmarkFrame) {
+            expectN3DeviceOrientation(bitmap, named: "Agent Radar")
+        } else {
+            expect(false, "Agent Radar artwork reaches the common N3 rendering boundary")
+        }
+
+        var tokensState = LiveTileState.unavailable
+        tokensState.accept(LiveTilePayload(value: "12.4M", label: "tokens today"))
+        if let bitmap = TokensTodayArtworkRenderer().render(tokensState) {
+            expectN3DeviceOrientation(bitmap, named: "Tokens Today")
+        } else {
+            expect(false, "Tokens Today artwork reaches the common N3 rendering boundary")
+        }
+
+        var systemState = LiveTileState.unavailable
+        systemState.accept(LiveTilePayload(
+            value: "system",
+            label: "system stats",
+            systemStats: SystemStatsMetrics(cpuPercent: 37, ramPercent: 81, ssdPercent: 96)
+        ))
+        if let bitmap = SystemStatsArtworkRenderer().render(systemState) {
+            expectN3DeviceOrientation(bitmap, named: "System Stats")
+        } else {
+            expect(false, "System Stats artwork reaches the common N3 rendering boundary")
+        }
+
+        let networkMetrics = NetworkLiveMetrics(
+            uploadBytesPerSecond: 125_000,
+            downloadBytesPerSecond: 1_250_000,
+            latencyMilliseconds: 38,
+            connection: .connected,
+            latencyFreshness: .current
+        )
+        var networkState = LiveTileState.unavailable
+        networkState.accept(LiveTilePayload(value: "network", label: "network", network: networkMetrics))
+        if let bitmap = NetworkLiveTileArtworkRenderer().render(networkState) {
+            expectN3DeviceOrientation(bitmap, named: "Network")
+        } else {
+            expect(false, "Network artwork reaches the common N3 rendering boundary")
+        }
+
+        let spotifySnapshot = SpotifyNowPlayingSnapshot(
+            state: .playing,
+            trackID: "spotify:track:orientation-fixture",
+            title: "Orientation fixture",
+            artist: "Stage Two",
+            album: "Asymmetric artwork",
+            artworkURL: "fixture://orientation/asymmetric",
+            artworkData: png
+        )
+        if let bitmap = SpotifyNowPlayingArtworkRenderer.render(spotifySnapshot) {
+            expectN3DeviceOrientation(bitmap, named: "Spotify Now Playing")
+            expectN3DeviceOrientation(bitmap, named: "Spotify transient rotary artwork")
+        } else {
+            expect(false, "Spotify and transient feedback artwork reach the common N3 rendering boundary")
+        }
+
+        if let bitmap = SystemVolumeFeedbackRenderer.makeBitmap(
+            state: SystemVolumeFeedbackState(volumePercent: 42, isMuted: false)
+        ) {
+            expectN3DeviceOrientation(bitmap, named: "System Volume overlay")
+        } else {
+            expect(false, "System Volume artwork reaches the common N3 rendering boundary")
+        }
+
+        // Page switches and HID reconnects both rebuild the visible batch from
+        // canonical bitmaps and serialize through the same DeviceController
+        // JPEG boundary. These fixtures guard those replayed upload frames.
+        expectN3DeviceOrientation(configuredBitmap, named: "page switch static upload")
+        expectN3DeviceOrientation(
+            CoolifyDeploymentRadarRenderer.makeBitmap(snapshot: failed) ?? configuredBitmap,
+            named: "device reconnection restored upload"
+        )
+    }
+
+    private static func expectN3DeviceOrientation(_ canonical: NSBitmapImageRep, named name: String) {
+        guard canonical.pixelsWide == 64,
+              canonical.pixelsHigh == 64,
+              let jpeg = LCDArtworkPipeline.makeDeviceJPEG(from: canonical),
+              let encoded = NSBitmapImageRep(data: jpeg) else {
+            expect(false, "\(name) artwork produces a 64 × 64 N3 JPEG")
+            return
+        }
+
+        // The N3 panel rotates the submitted raster counterclockwise. The
+        // encoder must therefore rotate clockwise once; this coordinate map
+        // detects quarter turns, mirrors, and a second application.
+        var totalError = 0.0
+        var samples = 0
+        for y in stride(from: 4, through: 59, by: 3) {
+            for x in stride(from: 4, through: 59, by: 3) {
+                guard let expected = canonical.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                      let actual = encoded.colorAt(x: 63 - y, y: x)?.usingColorSpace(.deviceRGB) else { continue }
+                totalError += abs(expected.redComponent - actual.redComponent)
+                    + abs(expected.greenComponent - actual.greenComponent)
+                    + abs(expected.blueComponent - actual.blueComponent)
+                samples += 3
+            }
+        }
+        let meanAbsoluteChannelError = samples == 0 ? 1 : totalError / Double(samples)
+        expect(meanAbsoluteChannelError < 0.075, "\(name) preview artwork matches one hardware orientation correction (MAE \(String(format: "%.3f", meanAbsoluteChannelError)))")
+        saveOrientationArtworkForReview(canonical, named: name)
+    }
+
+    private static func saveOrientationArtworkForReview(_ bitmap: NSBitmapImageRep, named name: String) {
+        let filename = name.lowercased().replacingOccurrences(of: " ", with: "-") + ".png"
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("build/verification/artwork-orientation", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard let png = bitmap.representation(using: .png, properties: [:]) else {
+                expect(false, "\(name) canonical artwork exports for visual orientation review")
+                return
+            }
+            try png.write(to: directory.appendingPathComponent(filename), options: .atomic)
+        } catch {
+            expect(false, "\(name) canonical artwork saves for visual orientation review: \(error)")
+        }
     }
 
     private static func testAgentRadarJPEGPipelineOrientation() {
         guard let preview = AgentRadarRenderer.makeBitmap(frame: AgentRadarRenderer.benchmarkFrame),
-              let jpeg = LCDArtworkPipeline.makeDeviceJPEG(from: preview, sourceKind: .agentRadar),
+              let jpeg = LCDArtworkPipeline.makeDeviceJPEG(from: preview),
               let decoded = NSBitmapImageRep(data: jpeg) else {
             expect(false, "asymmetric Agent Radar frame passes through the JPEG pipeline")
             return
