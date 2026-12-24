@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -17,6 +18,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var agentRadarHasCompletedResults = false
     @Published private(set) var agentRadarHasFailures = false
     @Published private(set) var agentRadarPreview: NSImage?
+    @Published var configurationIssue: String?
+    @Published var backupImportPreview: PortableBackupPreview?
+    @Published private(set) var importedLiveTileCommandsPaused = false
     @Published private(set) var liveTileStates: [LiveTileSourceKey: LiveTileState] = [:]
     @Published private(set) var liveTilePreviews: [LiveTileSourceKey: NSImage] = [:]
     @Published private(set) var customLiveTileTestState: LiveTileConnectionTestState = .idle
@@ -49,27 +53,88 @@ final class AppModel: ObservableObject {
     private var radarBenchmarkSlot: LCDArtworkSlot?
     private var radarBenchmarkShouldRestoreArtwork = true
     private var appActivationObserver: NSObjectProtocol?
+    private var backupInspection: PortableBackupInspection?
+    private var configurationWritesBlocked = false
 
     init(previewProfile: PadProfile? = nil) {
         if let previewProfile {
             profile = previewProfile
             profileNames = [previewProfile.name]
         } else {
-            let initialNames = profiles.names()
-            let preferredName = UserDefaults.standard.string(forKey: selectedProfileDefaultsKey)
-            if let preferredName, let preferred = profiles.load(named: preferredName) {
-                profile = preferred
+            do {
+                let initialNames = try profiles.names()
                 profileNames = initialNames
-            } else if let initialName = initialNames.first, let initial = profiles.load(named: initialName) {
-                profile = initial
-                profileNames = initialNames
-            } else {
-                let starter = PadProfile.starter()
-                try? profiles.save(starter)
-                profile = starter
-                profileNames = profiles.names()
+                if initialNames.isEmpty {
+                    let starter = PadProfile.starter()
+                    try profiles.save(starter, reason: "initial-profile")
+                    profile = starter
+                    profileNames = try profiles.names()
+                    UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
+                } else {
+                    let preferredName = UserDefaults.standard.string(forKey: selectedProfileDefaultsKey)
+                    let candidates = preferredName.map { initialNames.contains($0) ? [$0] : initialNames } ?? initialNames
+                    var loaded: LoadedProfile?
+                    var failedProfiles: [String] = []
+                    for name in candidates {
+                        do {
+                            loaded = try profiles.load(named: name)
+                            break
+                        } catch {
+                            failedProfiles.append("\(name): \(error.localizedDescription)")
+                            if preferredName == name { break }
+                        }
+                    }
+                    if let loaded {
+                        var selectedProfile = loaded.profile
+                        let workspaceMigrationNeeded = selectedProfile.migrateWorkspaceNavigationPresetMappings()
+                        if loaded.requiresSchemaMigration || workspaceMigrationNeeded {
+                            do {
+                                try profiles.save(
+                                    selectedProfile,
+                                    preferences: PortableAppPreferences(
+                                        appearance: UserDefaults.standard.string(forKey: ShortDockPreferenceKeys.appearance) ?? "dark",
+                                        selectedProfileName: selectedProfile.name
+                                    ),
+                                    reason: "schema-migration"
+                                )
+                            } catch {
+                                configurationIssue = "Loaded \(selectedProfile.name), but its safe migration could not be saved. The original is preserved. \(error.localizedDescription)"
+                                configurationWritesBlocked = true
+                            }
+                        }
+                        profile = selectedProfile
+                        if let failure = failedProfiles.first {
+                            configurationIssue = "Some saved profiles could not be loaded and remain untouched. \(failure)"
+                            configurationWritesBlocked = true
+                        } else if let preferredName, !initialNames.contains(preferredName) {
+                            configurationIssue = "The previously selected profile ‘\(preferredName)’ is missing. Loaded \(selectedProfile.name); other files were left untouched."
+                        }
+                        profileNames = try profiles.names()
+                        UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
+                    } else {
+                        let damagedName = preferredName ?? initialNames.first ?? "Default"
+                        profile = PadProfile.starter(named: damagedName)
+                        configurationWritesBlocked = true
+                        configurationIssue = "No saved profile could be read. Existing files were preserved and will not be replaced by defaults. \(failedProfiles.joined(separator: " · "))"
+                    }
+                }
+            } catch {
+                profile = PadProfile.starter()
+                profileNames = []
+                configurationWritesBlocked = true
+                configurationIssue = "Configuration storage could not be read. ShortDock is using an in-memory safe view and will not save defaults. \(error.localizedDescription)"
             }
-            UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
+        }
+
+        if let radarIssue = agentRadar.persistenceIssue {
+            if let configurationIssue {
+                self.configurationIssue = "\(configurationIssue) \(radarIssue)"
+            } else {
+                configurationIssue = radarIssue
+            }
+        }
+        agentRadar.onPersistenceIssue = { [weak self] issue in
+            self?.configurationIssue = issue
         }
 
         runner.onStatus = { [weak self] text in
@@ -553,32 +618,166 @@ final class AppModel: ObservableObject {
         cancelSystemVolumeFeedback(restoreUnderlying: false)
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         cancelCustomLiveTileTest()
-        profile = profiles.create(named: name)
-        UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
-        profileNames = profiles.names()
-        selectedControlID = "key1"
-        device.setBrightness(profile.brightness)
-        ensureAgentRadarMonitoringIfConfigured()
-        configureLiveTileMonitoring()
-        refreshLiveTilePreviews()
-        syncConfiguredImages()
-        activity = "Created profile \(profile.name)"
+        do {
+            profile = try profiles.create(named: name)
+            UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
+            profileNames = try profiles.names()
+            selectedControlID = "key1"
+            configurationWritesBlocked = false
+            configurationIssue = nil
+            device.setBrightness(profile.brightness)
+            ensureAgentRadarMonitoringIfConfigured()
+            configureLiveTileMonitoring()
+            refreshLiveTilePreviews()
+            syncConfiguredImages()
+            activity = "Created profile \(profile.name)"
+        } catch {
+            activity = "Could not create a profile: \(error.localizedDescription)"
+            configurationIssue = error.localizedDescription
+        }
     }
 
     func loadProfile(_ name: String) {
-        guard let loaded = profiles.load(named: name) else { return }
+        let loaded: LoadedProfile
+        do {
+            loaded = try profiles.load(named: name)
+        } catch {
+            configurationIssue = "Profile ‘\(name)’ remains unchanged. \(error.localizedDescription)"
+            activity = configurationIssue ?? "Could not load profile \(name)"
+            return
+        }
         cancelSystemVolumeFeedback(restoreUnderlying: false)
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         cancelCustomLiveTileTest()
-        profile = loaded
+        var newProfile = loaded.profile
+        let needsWorkspaceMigration = newProfile.migrateWorkspaceNavigationPresetMappings()
+        if loaded.requiresSchemaMigration || needsWorkspaceMigration {
+            do {
+                try profiles.save(newProfile, preferences: portablePreferences(selectedProfileName: newProfile.name), reason: "schema-migration")
+            } catch {
+                configurationIssue = "Profile ‘\(name)’ loaded, but migration was not saved. The original file remains intact. \(error.localizedDescription)"
+                activity = configurationIssue ?? "Could not migrate profile \(name)"
+                configurationWritesBlocked = true
+                return
+            }
+        }
+        profile = newProfile
         UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         selectedControlID = "key1"
+        configurationWritesBlocked = false
+        configurationIssue = nil
         device.setBrightness(profile.brightness)
         ensureAgentRadarMonitoringIfConfigured()
         configureLiveTileMonitoring()
         refreshLiveTilePreviews()
         syncConfiguredImages()
         activity = "Loaded profile \(name)"
+    }
+
+    func exportConfigurationBackup() {
+        let panel = NSSavePanel()
+        panel.title = "Export ShortDock Backup"
+        panel.nameFieldStringValue = "ShortDock-Backup.shortdock"
+        panel.allowedContentTypes = [UTType(filenameExtension: "shortdock") ?? .zip]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            try PortableBackupArchive.export(
+                store: profiles,
+                preferences: portablePreferences(),
+                to: destination,
+                allowReplacingExistingFile: true
+            )
+            activity = "Exported a portable backup with \(profileNames.count) profile(s)"
+        } catch {
+            activity = "Backup export failed: \(error.localizedDescription)"
+            configurationIssue = error.localizedDescription
+        }
+    }
+
+    func chooseConfigurationBackupToImport() {
+        let panel = NSOpenPanel()
+        panel.title = "Preview ShortDock Backup"
+        panel.allowedContentTypes = [UTType(filenameExtension: "shortdock") ?? .zip]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            backupInspection = try PortableBackupArchive.inspect(archiveAt: url)
+            backupImportPreview = backupInspection?.preview
+            activity = "Backup validated · review its contents before replacing configuration"
+        } catch {
+            backupInspection = nil
+            backupImportPreview = nil
+            activity = "Backup import stopped: \(error.localizedDescription)"
+            configurationIssue = error.localizedDescription
+        }
+    }
+
+    func cancelConfigurationBackupImport() {
+        backupImportPreview = nil
+        backupInspection = nil
+    }
+
+    func confirmConfigurationBackupImport() -> Bool {
+        guard let backupInspection else { return false }
+        let currentPreferences = portablePreferences()
+        let importedCustomLiveTileCommandCount = backupInspection.preview.customLiveTileCommandCount
+        do {
+            let selectedProfileURL = backupInspection.stagingDirectoryURL
+                .appendingPathComponent("Profiles", isDirectory: true)
+                .appendingPathComponent(backupInspection.preferences.selectedProfileName)
+                .appendingPathExtension("json")
+            let restoredProfile = try ProfileFileValidator.decode(
+                Data(contentsOf: selectedProfileURL),
+                expectedName: backupInspection.preferences.selectedProfileName
+            ).profile
+            let restoredPreferences = try profiles.applyBackup(backupInspection, currentPreferences: currentPreferences)
+            cancelSystemVolumeFeedback(restoreUnderlying: false)
+            cancelRadarAnimationBenchmark(restoreArtwork: false)
+            cancelCustomLiveTileTest()
+            liveTileMonitors.values.forEach { $0.setEnabled(false) }
+            liveTileMonitors.removeAll()
+            liveTileStates = [:]
+            liveTilePreviews = [:]
+            displayedLiveTileArtwork.removeAll()
+            displayedRadarFrames.removeAll()
+
+            profile = restoredProfile
+            profileNames = backupInspection.preview.profiles.map(\.id)
+            selectedControlID = "key1"
+            UserDefaults.standard.set(restoredPreferences.appearance, forKey: ShortDockPreferenceKeys.appearance)
+            UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
+            configurationWritesBlocked = false
+            configurationIssue = nil
+            importedLiveTileCommandsPaused = importedCustomLiveTileCommandCount > 0
+            backupImportPreview = nil
+            self.backupInspection = nil
+            do {
+                try agentRadar.reloadPersistedArchive()
+            } catch {
+                configurationIssue = "The profile backup was restored, but Agent Radar history could not be reloaded. \(error.localizedDescription)"
+            }
+            device.setBrightness(profile.brightness)
+            ensureAgentRadarMonitoringIfConfigured()
+            configureLiveTileMonitoring()
+            refreshLiveTilePreviews()
+            syncConfiguredImages()
+            activity = "Imported backup · restored \(profileNames.count) profile(s); imported shell commands were not run"
+            return true
+        } catch {
+            activity = "Backup restore failed: \(error.localizedDescription)"
+            configurationIssue = "The current configuration was preserved. \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func resumeImportedLiveTileCommands() {
+        guard importedLiveTileCommandsPaused else { return }
+        importedLiveTileCommandsPaused = false
+        configureLiveTileMonitoring()
+        activity = "Started imported custom Live Tile commands for visible keys"
     }
 
     func importIcon(from url: URL, for slot: LCDArtworkSlot) {
@@ -1003,6 +1202,7 @@ final class AppModel: ObservableObject {
         let activeKeys = Set(profile.activePage.controls.values.compactMap { control -> LiveTileSourceKey? in
             guard let key = liveTileSourceKey(for: control) else { return nil }
             if case .custom(let configuration) = key {
+                guard !importedLiveTileCommandsPaused else { return nil }
                 let command = configuration.command.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !command.isEmpty,
                       command.count <= CustomLiveTileConfiguration.maximumCommandCharacters else { return nil }
@@ -1160,12 +1360,37 @@ final class AppModel: ObservableObject {
     }
 
     private func persist() {
+        guard !configurationWritesBlocked else {
+            activity = "Configuration is read-only until you load a valid profile or create a new one."
+            return
+        }
         do {
-            try profiles.save(profile)
-            profileNames = profiles.names()
+            try profiles.save(profile, preferences: portablePreferences())
+            profileNames = try profiles.names()
         } catch {
             activity = "Could not save profile: \(error.localizedDescription)"
+            configurationIssue = error.localizedDescription
+            configurationWritesBlocked = true
         }
+    }
+
+    func setAppearancePreference(_ appearance: String) {
+        let currentAppearance = UserDefaults.standard.string(forKey: ShortDockPreferenceKeys.appearance) ?? "dark"
+        guard ["dark", "light", "system"].contains(appearance),
+              currentAppearance != appearance else { return }
+        do {
+            try profiles.captureFullSnapshot(preferences: portablePreferences(), reason: "before-preference-change")
+            UserDefaults.standard.set(appearance, forKey: ShortDockPreferenceKeys.appearance)
+        } catch {
+            configurationIssue = "Appearance was not changed because the current configuration could not be snapshotted. \(error.localizedDescription)"
+        }
+    }
+
+    private func portablePreferences(selectedProfileName: String? = nil) -> PortableAppPreferences {
+        PortableAppPreferences(
+            appearance: UserDefaults.standard.string(forKey: ShortDockPreferenceKeys.appearance) ?? "dark",
+            selectedProfileName: selectedProfileName ?? profile.name
+        )
     }
 
     private static func actionDescription(_ control: ControlProfile) -> String {

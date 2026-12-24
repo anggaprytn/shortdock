@@ -128,6 +128,42 @@ struct MainView: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
+            if let issue = model.configurationIssue {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(issue)
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        model.configurationIssue = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss configuration warning")
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.top, 10)
+            }
+            if model.importedLiveTileCommandsPaused {
+                HStack(spacing: 8) {
+                    Image(systemName: "pause.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("Imported custom Live Tile commands are paused.")
+                        .font(.callout)
+                    Spacer()
+                    Button("Start visible tile commands") {
+                        model.resumeImportedLiveTileCommands()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.top, 8)
+            }
             Divider().padding(.top, 15)
 
             GeometryReader { geometry in
@@ -192,6 +228,13 @@ struct MainView: View {
                 pendingArtworkSlot = nil
             }
         }
+        .sheet(item: $model.backupImportPreview) { preview in
+            PortableBackupImportSheet(
+                preview: preview,
+                onCancel: model.cancelConfigurationBackupImport,
+                onConfirm: model.confirmConfigurationBackupImport
+            )
+        }
         .alert("Create a profile", isPresented: $showingNewProfile) {
             TextField("Profile name", text: $newProfileName)
             Button("Create") { model.createProfile(named: newProfileName) }
@@ -225,7 +268,10 @@ struct MainView: View {
             }
             .help("Open device events and Agent Radar diagnostics")
 
-            AppearanceMenu(selection: $appearanceValue)
+            AppearanceMenu(selection: Binding(
+                get: { appearanceValue },
+                set: { model.setAppearancePreference($0) }
+            ))
 
             DeviceConnectionButton(device: model.device, title: "Sync page") {
                 model.syncConfiguredImages()
@@ -1031,6 +1077,17 @@ struct MainView: View {
             } label: {
                 Label("New Profile…", systemImage: "plus")
             }
+            Divider()
+            Button {
+                model.exportConfigurationBackup()
+            } label: {
+                Label("Export Backup…", systemImage: "square.and.arrow.up")
+            }
+            Button {
+                model.chooseConfigurationBackupToImport()
+            } label: {
+                Label("Import Backup…", systemImage: "square.and.arrow.down")
+            }
         } label: {
             Label(model.profile.name, systemImage: "square.stack.3d.up")
                 .lineLimit(1)
@@ -1452,6 +1509,91 @@ private struct AppearanceMenu: View {
 }
 
 @MainActor
+private struct PortableBackupImportSheet: View {
+    let preview: PortableBackupPreview
+    let onCancel: () -> Void
+    let onConfirm: () -> Bool
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Import ShortDock Backup")
+                    .font(.title2.weight(.semibold))
+                Text("Version \(preview.formatVersion) · configuration schema \(preview.schemaVersion)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("Profiles and pages", systemImage: "square.stack.3d.up")
+                        Spacer()
+                        Text("\(preview.profiles.count) profile(s)")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(preview.profiles) { profile in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(profile.id)
+                                .font(.headline)
+                            Text(profile.pageNames.joined(separator: " · "))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Text("\(profile.actionCount) action mapping(s) · \(profile.displayCount) display(s) · \(profile.rotaryMappingCount) rotary mapping(s) · \(profile.artworkCount) artwork file(s)")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            if profile.shellCommandCount > 0 {
+                                Label("\(profile.shellCommandCount) shell command(s) stored; none will run during import", systemImage: "terminal")
+                                    .font(.callout)
+                                    .foregroundStyle(.orange)
+                            }
+                            if profile.customLiveTileCommandCount > 0 {
+                                Label("\(profile.customLiveTileCommandCount) custom tile command(s) stored; tiles remain paused after import", systemImage: "pause.circle")
+                                    .font(.callout)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    LabeledContent("Appearance", value: preview.preferences.appearance.capitalized)
+                    LabeledContent("Selected profile", value: preview.preferences.selectedProfileName)
+                    LabeledContent("Artwork files", value: "\(preview.artworkCount)")
+                    LabeledContent(
+                        "Agent Radar history",
+                        value: preview.agentRadarSessionCount.map { "\($0) session(s)" } ?? "Not included"
+                    )
+                }
+            }
+
+            Text("Import replaces the current profiles, pages, mappings, artwork, and preferences. A recovery snapshot will be created first. Shell actions are stored without running. Custom Live Tile commands stay paused after import until you start them.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            HStack {
+                Button("Cancel") {
+                    onCancel()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Replace with Backup", role: .destructive) {
+                    if onConfirm() { dismiss() }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 560, height: 600)
+    }
+}
+
+@MainActor
 struct ActivityView: View {
     @ObservedObject var model: AppModel
     @AppStorage("ShortDock.appearance") private var appearanceValue = InterfaceAppearance.dark.rawValue
@@ -1472,7 +1614,10 @@ struct ActivityView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                AppearanceMenu(selection: $appearanceValue)
+                AppearanceMenu(selection: Binding(
+                    get: { appearanceValue },
+                    set: { model.setAppearancePreference($0) }
+                ))
             }
 
             Divider()

@@ -50,7 +50,7 @@ enum AgentRadarSourceUpdate: Sendable {
     case event(AgentRadarSourceEvent)
 }
 
-private struct AgentRadarSession: Codable, Identifiable, Equatable {
+struct AgentRadarSession: Codable, Identifiable, Equatable {
     var id: String
     var state: AgentRadarState
     var kind: String?
@@ -65,8 +65,23 @@ private struct AgentRadarSession: Codable, Identifiable, Equatable {
     var updatedAt: Date
 }
 
-private struct AgentRadarArchive: Codable {
+struct AgentRadarArchive: Codable {
     var sessions: [AgentRadarSession]
+}
+
+enum AgentRadarArchiveValidator {
+    static func validate(_ data: Data) throws {
+        let archive = try JSONDecoder().decode(AgentRadarArchive.self, from: data)
+        guard archive.sessions.count <= 20_000 else {
+            throw ConfigurationStorageError.invalidProfile("the Agent Radar archive contains too many sessions")
+        }
+        var identifiers = Set<String>()
+        for session in archive.sessions {
+            guard !session.id.isEmpty, identifiers.insert(session.id).inserted else {
+                throw ConfigurationStorageError.invalidProfile("the Agent Radar archive contains an empty or duplicate session ID")
+            }
+        }
+    }
 }
 
 /// Provider-independent, state-only projection for the nine-dot display.
@@ -78,14 +93,30 @@ final class AgentRadarStore: ObservableObject {
 
     private let archiveURL: URL
     private var sessions: [String: AgentRadarSession]
+    private var archiveWritesBlocked = false
+    private(set) var persistenceIssue: String?
+    var onPersistenceIssue: ((String) -> Void)?
     private var slotAssignments = Array<String?>(repeating: nil, count: 9)
     private let completedRetention: TimeInterval = 15 * 60
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let directory = support.appendingPathComponent("ShortDock", isDirectory: true)
-        archiveURL = directory.appendingPathComponent("AgentRadar.json")
-        let archive = (try? Data(contentsOf: archiveURL)).flatMap { try? JSONDecoder().decode(AgentRadarArchive.self, from: $0) }
+        let archiveFileURL = directory.appendingPathComponent("AgentRadar.json")
+        archiveURL = archiveFileURL
+        var archive: AgentRadarArchive?
+        if FileManager.default.fileExists(atPath: archiveFileURL.path) {
+            do {
+                let data = try ConfigurationFileLock.withExclusiveLock(rootURL: directory) {
+                    try Data(contentsOf: archiveFileURL)
+                }
+                try AgentRadarArchiveValidator.validate(data)
+                archive = try JSONDecoder().decode(AgentRadarArchive.self, from: data)
+            } catch {
+                archiveWritesBlocked = true
+                persistenceIssue = "Agent Radar history could not be read and will not be replaced. \(error.localizedDescription)"
+            }
+        }
         sessions = (archive?.sessions ?? []).reduce(into: [:]) { $0[$1.id] = $1 }
         pruneExpiredCompletions()
         updateCount()
@@ -180,6 +211,21 @@ final class AgentRadarStore: ObservableObject {
         }
         updateCount()
         saveArchive()
+    }
+
+    func reloadPersistedArchive() throws {
+        let directory = archiveURL.deletingLastPathComponent()
+        let archive = try ConfigurationFileLock.withExclusiveLock(rootURL: directory) { () -> AgentRadarArchive? in
+            guard FileManager.default.fileExists(atPath: archiveURL.path) else { return nil }
+            let data = try Data(contentsOf: archiveURL)
+            try AgentRadarArchiveValidator.validate(data)
+            return try JSONDecoder().decode(AgentRadarArchive.self, from: data)
+        }
+        sessions = (archive?.sessions ?? []).reduce(into: [:]) { $0[$1.id] = $1 }
+        archiveWritesBlocked = false
+        persistenceIssue = nil
+        pruneExpiredCompletions()
+        updateCount()
     }
 
     private func applySnapshot(_ sources: [AgentRadarSourceSession]) {
@@ -332,11 +378,20 @@ final class AgentRadarStore: ObservableObject {
     }
 
     private func saveArchive() {
+        guard !archiveWritesBlocked else { return }
         let directory = archiveURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let archive = AgentRadarArchive(sessions: Array(sessions.values))
-        guard let data = try? JSONEncoder().encode(archive) else { return }
-        try? data.write(to: archiveURL, options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(archive)
+            try AgentRadarArchiveValidator.validate(data)
+            try ConfigurationFileLock.withExclusiveLock(rootURL: directory) {
+                try AtomicConfigurationFile.replace(data, at: archiveURL)
+            }
+        } catch {
+            archiveWritesBlocked = true
+            persistenceIssue = "Agent Radar history could not be saved safely. \(error.localizedDescription)"
+            onPersistenceIssue?(persistenceIssue ?? "Agent Radar history could not be saved safely.")
+        }
     }
 
 }

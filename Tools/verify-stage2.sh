@@ -17,6 +17,8 @@ swiftc \
   -framework Network \
   -framework ApplicationServices \
   "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/ConfigurationStore.swift" \
+  "$ROOT_DIR/Sources/PortableBackup.swift" \
   "$ROOT_DIR/Sources/AgentRadar.swift" \
   "$ROOT_DIR/Sources/LCDPageTransition.swift" \
   "$ROOT_DIR/Sources/LCDArtworkPipeline.swift" \

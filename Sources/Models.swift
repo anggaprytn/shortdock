@@ -119,7 +119,7 @@ struct NetworkLiveTileConfiguration: Codable, Equatable, Hashable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(probeHost: (try? values.decode(String.self, forKey: .probeHost)) ?? Self.defaultProbeHost)
+        self.init(probeHost: try values.decodeIfPresent(String.self, forKey: .probeHost) ?? Self.defaultProbeHost)
     }
 
     private static func normalized(_ host: String) -> String {
@@ -194,12 +194,12 @@ struct SystemStatsConfiguration: Codable, Equatable, Hashable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            metrics: (try? values.decode(Set<SystemStatsMetric>.self, forKey: .metrics)) ?? Set(SystemStatsMetric.allCases),
-            semanticColorsEnabled: (try? values.decode(Bool.self, forKey: .semanticColorsEnabled)) ?? false,
-            warningThresholdPercent: (try? values.decode(Int.self, forKey: .warningThresholdPercent)) ?? Self.defaultWarningThresholdPercent,
-            criticalThresholdPercent: (try? values.decode(Int.self, forKey: .criticalThresholdPercent)) ?? Self.defaultCriticalThresholdPercent,
-            warningColor: (try? values.decode(SystemStatsSemanticColor.self, forKey: .warningColor)) ?? .amber,
-            criticalColor: (try? values.decode(SystemStatsSemanticColor.self, forKey: .criticalColor)) ?? .red
+            metrics: try values.decodeIfPresent(Set<SystemStatsMetric>.self, forKey: .metrics) ?? Set(SystemStatsMetric.allCases),
+            semanticColorsEnabled: try values.decodeIfPresent(Bool.self, forKey: .semanticColorsEnabled) ?? false,
+            warningThresholdPercent: try values.decodeIfPresent(Int.self, forKey: .warningThresholdPercent) ?? Self.defaultWarningThresholdPercent,
+            criticalThresholdPercent: try values.decodeIfPresent(Int.self, forKey: .criticalThresholdPercent) ?? Self.defaultCriticalThresholdPercent,
+            warningColor: try values.decodeIfPresent(SystemStatsSemanticColor.self, forKey: .warningColor) ?? .amber,
+            criticalColor: try values.decodeIfPresent(SystemStatsSemanticColor.self, forKey: .criticalColor) ?? .red
         )
     }
 
@@ -237,8 +237,8 @@ struct CustomLiveTileConfiguration: Codable, Equatable, Hashable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            command: (try? values.decode(String.self, forKey: .command)) ?? "",
-            refreshIntervalSeconds: (try? values.decode(Int.self, forKey: .refreshIntervalSeconds))
+            command: try values.decodeIfPresent(String.self, forKey: .command) ?? "",
+            refreshIntervalSeconds: try values.decodeIfPresent(Int.self, forKey: .refreshIntervalSeconds)
                 ?? Self.defaultRefreshIntervalSeconds
         )
     }
@@ -389,6 +389,7 @@ struct PadPage: Codable, Equatable, Identifiable {
 }
 
 struct PadProfile: Codable, Equatable, Identifiable {
+    static let currentSchemaVersion = 1
     private static let workspaceNavigationScripts: [String: String] = [
         "CCW": "tell application \"System Events\" to key code 123 using control down",
         "Press": "tell application \"System Events\" to key code 126 using control down",
@@ -404,7 +405,7 @@ struct PadProfile: Codable, Equatable, Identifiable {
     var systemVolumeFeedback: SystemVolumeFeedbackConfiguration
 
     private enum CodingKeys: String, CodingKey {
-        case name, brightness, controls, pages, activePageID, rotaryPresets, systemVolumeFeedback
+        case schemaVersion, name, brightness, controls, pages, activePageID, rotaryPresets, systemVolumeFeedback
     }
 
     var id: String { name }
@@ -459,14 +460,24 @@ struct PadProfile: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        if let schemaVersion = try values.decodeIfPresent(Int.self, forKey: .schemaVersion),
+           schemaVersion < 0 || schemaVersion > Self.currentSchemaVersion {
+            throw DecodingError.dataCorruptedError(
+                forKey: .schemaVersion,
+                in: values,
+                debugDescription: "Unsupported ShortDock profile schema version \(schemaVersion)."
+            )
+        }
         let name = try values.decode(String.self, forKey: .name)
         let brightness = try values.decodeIfPresent(Int.self, forKey: .brightness) ?? 50
         let controls = try values.decodeIfPresent([String: ControlProfile].self, forKey: .controls) ?? [:]
         let pages = try values.decodeIfPresent([PadPage].self, forKey: .pages)
         let activePageID = try values.decodeIfPresent(String.self, forKey: .activePageID)
         let rotaryPresets = try values.decodeIfPresent([String: RotaryPreset].self, forKey: .rotaryPresets) ?? [:]
-        let systemVolumeFeedback = (try? values.decode(SystemVolumeFeedbackConfiguration.self, forKey: .systemVolumeFeedback))
-            ?? SystemVolumeFeedbackConfiguration()
+        let systemVolumeFeedback = try values.decodeIfPresent(
+            SystemVolumeFeedbackConfiguration.self,
+            forKey: .systemVolumeFeedback
+        ) ?? SystemVolumeFeedbackConfiguration()
         self.init(
             name: name,
             brightness: brightness,
@@ -522,6 +533,7 @@ struct PadProfile: Codable, Equatable, Identifiable {
 
     func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(Self.currentSchemaVersion, forKey: .schemaVersion)
         try values.encode(name, forKey: .name)
         try values.encode(brightness, forKey: .brightness)
         try values.encode(controls, forKey: .controls)
@@ -686,107 +698,5 @@ struct PadProfile: Codable, Equatable, Identifiable {
         case "button9": return visiblePages[2].id
         default: return nil
         }
-    }
-}
-
-final class ProfileStore {
-    private let rootURL: URL
-    private let profilesURL: URL
-
-    init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        rootURL = support.appendingPathComponent("ShortDock", isDirectory: true)
-        profilesURL = rootURL.appendingPathComponent("Profiles", isDirectory: true)
-        try? FileManager.default.createDirectory(at: profilesURL, withIntermediateDirectories: true)
-    }
-
-    func names() -> [String] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: profilesURL, includingPropertiesForKeys: nil)) ?? []
-        return files
-            .filter { $0.pathExtension.lowercased() == "json" }
-            .map { $0.deletingPathExtension().lastPathComponent }
-            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-    }
-
-    func load(named name: String) -> PadProfile? {
-        guard let data = try? Data(contentsOf: profileURL(for: name)),
-              var profile = try? JSONDecoder().decode(PadProfile.self, from: data) else {
-            return nil
-        }
-        if profile.migrateWorkspaceNavigationPresetMappings() {
-            try? save(profile)
-        }
-        return profile
-    }
-
-    func save(_ profile: PadProfile) throws {
-        try FileManager.default.createDirectory(at: profilesURL, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(profile)
-        try data.write(to: profileURL(for: profile.name), options: .atomic)
-    }
-
-    func create(named requestedName: String) -> PadProfile {
-        let base = requestedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Profile" : requestedName
-        let existing = Set(names().map { $0.lowercased() })
-        var name = base
-        var suffix = 2
-        while existing.contains(name.lowercased()) {
-            name = "\(base) \(suffix)"
-            suffix += 1
-        }
-        let profile = PadProfile.starter(named: name)
-        try? save(profile)
-        return profile
-    }
-
-    func copyIcon(from sourceURL: URL, profileName: String, pageID: String, controlID: String) throws -> String {
-        let assetsDirectory = pageDirectory(profileName: profileName, pageID: pageID)
-            .appendingPathComponent("assets", isDirectory: true)
-        try FileManager.default.createDirectory(at: assetsDirectory, withIntermediateDirectories: true)
-
-        let ext = sourceURL.pathExtension.isEmpty ? "img" : sourceURL.pathExtension.lowercased()
-        let filename = "\(safeComponent(controlID))-\(UUID().uuidString.prefix(8)).\(ext)"
-        let destination = assetsDirectory.appendingPathComponent(filename)
-        let didStartScope = sourceURL.startAccessingSecurityScopedResource()
-        defer { if didStartScope { sourceURL.stopAccessingSecurityScopedResource() } }
-        try FileManager.default.copyItem(at: sourceURL, to: destination)
-        return filename
-    }
-
-    func iconURL(profileName: String, pageID: String, filename: String?) -> URL? {
-        guard let filename, !filename.contains("/"), !filename.contains("\\") else { return nil }
-        let pageURL = pageDirectory(profileName: profileName, pageID: pageID)
-            .appendingPathComponent("assets", isDirectory: true)
-            .appendingPathComponent(filename)
-        if FileManager.default.fileExists(atPath: pageURL.path) { return pageURL }
-
-        // Older profiles kept key artwork in the profile-level assets folder.
-        let legacyURL = directoryURL(for: profileName)
-            .appendingPathComponent("assets", isDirectory: true)
-            .appendingPathComponent(filename)
-        return FileManager.default.fileExists(atPath: legacyURL.path) ? legacyURL : nil
-    }
-
-    private func profileURL(for name: String) -> URL {
-        profilesURL.appendingPathComponent(safeComponent(name)).appendingPathExtension("json")
-    }
-
-    private func directoryURL(for name: String) -> URL {
-        profilesURL.appendingPathComponent(safeComponent(name), isDirectory: true)
-    }
-
-    private func pageDirectory(profileName: String, pageID: String) -> URL {
-        directoryURL(for: profileName)
-            .appendingPathComponent("pages", isDirectory: true)
-            .appendingPathComponent(safeComponent(pageID), isDirectory: true)
-    }
-
-    private func safeComponent(_ value: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -_"))
-        let cleaned = value.unicodeScalars.map { allowed.contains($0) ? String($0) : "-" }.joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "Profile" : cleaned
     }
 }

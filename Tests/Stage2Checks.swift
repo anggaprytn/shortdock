@@ -95,6 +95,23 @@ private final class LiveTileCommandResultBox: @unchecked Sendable {
     }
 }
 
+private final class LockedFailureCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = 0
+
+    func increment() {
+        lock.lock()
+        stored += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
 @main
 struct Stage2Checks {
     @MainActor
@@ -103,6 +120,7 @@ struct Stage2Checks {
         testLegacyControlDecoding()
         testThreePageProfileMigration()
         testPageSpecificAndGlobalControls()
+        testConfigurationDurabilityAndPortableBackups()
         testRotaryPresetsAndCustomization()
         testWorkspaceNavigationMigration()
         testWorkspaceNavigationCommandMappings()
@@ -135,6 +153,167 @@ struct Stage2Checks {
         testShellCancellationAndConcurrency()
         testCancellationStopsDescendant()
         print("Stage 2 checks passed")
+    }
+
+    private static func testConfigurationDurabilityAndPortableBackups() {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ShortDock-Configuration-checks-\(UUID().uuidString)", isDirectory: true)
+        let sourceRoot = base.appendingPathComponent("Source", isDirectory: true)
+        let destinationRoot = base.appendingPathComponent("Destination", isDirectory: true)
+        let damagedRoot = base.appendingPathComponent("Damaged", isDirectory: true)
+        let migrationRoot = base.appendingPathComponent("Migration", isDirectory: true)
+        let rotationRoot = base.appendingPathComponent("Rotation", isDirectory: true)
+        let incompatibleRoot = base.appendingPathComponent("Incompatible", isDirectory: true)
+        let concurrentRoot = base.appendingPathComponent("Concurrent", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        do {
+            let source = ProfileStore(rootURL: sourceRoot)
+            let executionMarker = base.appendingPathComponent("import-command-ran.txt")
+            var primary = PadProfile.starter(named: "Primary")
+            primary.pages[0].name = "Studio"
+            var key = primary.control("key1", pageID: "page1")
+            key.title = "Network"
+            key.action = .shellCommand
+            key.shellCommand = "touch '\(executionMarker.path)'"
+            key.display = .network
+            key.network = NetworkLiveTileConfiguration(probeHost: "gateway.example")
+            key.customLiveTile = CustomLiveTileConfiguration(command: "touch '\(executionMarker.path)'", refreshIntervalSeconds: 15)
+            key.iconFilename = "key1-art.png"
+            primary.setControl(key, pageID: "page1")
+            primary.setControl(ControlProfile(id: "knob1CW", action: .shortcut, shortcut: "⌘+") )
+
+            let assetDirectory = source.profileDirectoryURL(for: primary.name)
+                .appendingPathComponent("pages", isDirectory: true)
+                .appendingPathComponent("page1", isDirectory: true)
+                .appendingPathComponent("assets", isDirectory: true)
+            try FileManager.default.createDirectory(at: assetDirectory, withIntermediateDirectories: true)
+            try Data([0x89, 0x50, 0x4e, 0x47]).write(to: assetDirectory.appendingPathComponent("key1-art.png"))
+            try source.save(primary, preferences: PortableAppPreferences(appearance: "dark", selectedProfileName: "Primary"))
+            _ = try source.create(named: "Secondary")
+            try Data(#"{"sessions":[]}"#.utf8).write(to: sourceRoot.appendingPathComponent("AgentRadar.json"))
+
+            let archiveURL = base.appendingPathComponent("portable.shortdock")
+            try PortableBackupArchive.export(
+                store: source,
+                preferences: PortableAppPreferences(appearance: "light", selectedProfileName: "Secondary"),
+                to: archiveURL
+            )
+            let inspection = try PortableBackupArchive.inspect(archiveAt: archiveURL)
+            expect(inspection.preview.profiles.count == 2, "portable backup previews every profile")
+            expect(inspection.preview.profiles.first(where: { $0.id == "Primary" })?.pageNames.contains("Studio") == true, "portable preview lists saved pages")
+            expect(inspection.preview.profiles.first(where: { $0.id == "Primary" })?.shellCommandCount == 1, "portable preview identifies executable actions without running them")
+            expect(inspection.preview.customLiveTileCommandCount == 1, "portable preview identifies custom Live Tile commands")
+            expect(inspection.preview.agentRadarSessionCount == 0, "portable backup includes validated Agent Radar state")
+
+            let invalidArchiveURL = base.appendingPathComponent("invalid.shortdock")
+            try Data("not a ZIP archive".utf8).write(to: invalidArchiveURL)
+            do {
+                _ = try PortableBackupArchive.inspect(archiveAt: invalidArchiveURL)
+                expect(false, "invalid portable archive is rejected before import")
+            } catch {
+                expect(true, "invalid portable archive is rejected before import")
+            }
+
+            let destination = ProfileStore(rootURL: destinationRoot)
+            _ = try destination.create(named: "Old")
+            let restoredPreferences = try destination.applyBackup(
+                inspection,
+                currentPreferences: PortableAppPreferences(appearance: "dark", selectedProfileName: "Old")
+            )
+            let restored = try destination.load(named: "Primary").profile
+            let restoredNames = try destination.names().sorted()
+            let fullSnapshotCount = try destination.snapshotCount(fullConfiguration: true)
+            expect(restoredPreferences == PortableAppPreferences(appearance: "light", selectedProfileName: "Secondary"), "portable backup restores application preferences")
+            expect(restoredNames == ["Primary", "Secondary"], "portable backup replaces all profiles")
+            expect(restored.pages[0].control("key1").network.probeHost == "gateway.example", "portable backup preserves Live Tile configuration")
+            expect(restored.pages[0].control("key1").shellCommand == "touch '\(executionMarker.path)'", "portable backup preserves configured actions")
+            expect(restored.control("knob1CW").shortcut == "⌘+", "portable backup preserves rotary mappings")
+            let restoredAsset = destination.profileDirectoryURL(for: "Primary")
+                .appendingPathComponent("pages", isDirectory: true)
+                .appendingPathComponent("page1", isDirectory: true)
+                .appendingPathComponent("assets", isDirectory: true)
+                .appendingPathComponent("key1-art.png")
+            expect(FileManager.default.fileExists(atPath: restoredAsset.path), "portable backup carries artwork with relative references")
+            expect(FileManager.default.fileExists(atPath: destinationRoot.appendingPathComponent("AgentRadar.json").path), "portable restore includes Agent Radar archive")
+            expect(fullSnapshotCount == 1, "portable restore snapshots the replaced configuration")
+            expect(!FileManager.default.fileExists(atPath: executionMarker.path), "preview and import never execute stored shell commands")
+
+            let damaged = ProfileStore(rootURL: damagedRoot)
+            var brokenProfile = PadProfile.starter(named: "Broken")
+            try damaged.save(brokenProfile)
+            let brokenURL = damagedRoot.appendingPathComponent("Profiles", isDirectory: true).appendingPathComponent("Broken.json")
+            let unreadableData = Data("{not-json".utf8)
+            try unreadableData.write(to: brokenURL, options: .atomic)
+            brokenProfile.pages[0].name = "Replacement"
+            do {
+                try damaged.save(brokenProfile)
+                expect(false, "unreadable profile cannot be silently replaced")
+            } catch {
+                expect((try? Data(contentsOf: brokenURL)) == unreadableData, "failed replacement preserves the original unreadable bytes")
+                expect((try? damaged.snapshotCount()) == 1, "failed replacement keeps a recovery snapshot")
+            }
+
+            let migrating = ProfileStore(rootURL: migrationRoot)
+            let legacy = PadProfile.starter(named: "Legacy")
+            var legacyObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as! [String: Any]
+            legacyObject.removeValue(forKey: "schemaVersion")
+            let legacyData = try JSONSerialization.data(withJSONObject: legacyObject)
+            let migrationURL = migrationRoot.appendingPathComponent("Profiles", isDirectory: true).appendingPathComponent("Legacy.json")
+            try FileManager.default.createDirectory(at: migrationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try legacyData.write(to: migrationURL, options: .atomic)
+            let loadedLegacy = try migrating.load(named: "Legacy")
+            expect(loadedLegacy.requiresSchemaMigration, "legacy profile is recognized as requiring migration")
+            try migrating.save(loadedLegacy.profile, reason: "schema-migration")
+            let migrationSnapshotCount = try migrating.snapshotCount()
+            expect(migrationSnapshotCount == 1, "schema migration snapshots the original profile first")
+            let migratedObject = try JSONSerialization.jsonObject(with: Data(contentsOf: migrationURL)) as? [String: Any]
+            expect((migratedObject?["schemaVersion"] as? Int) == PadProfile.currentSchemaVersion, "successful migration writes the supported schema")
+
+            let incompatible = ProfileStore(rootURL: incompatibleRoot)
+            let tooNewProfile = PadProfile.starter(named: "Future")
+            try incompatible.save(tooNewProfile)
+            let incompatibleURL = incompatibleRoot.appendingPathComponent("Profiles", isDirectory: true).appendingPathComponent("Future.json")
+            var futureObject = try JSONSerialization.jsonObject(with: Data(contentsOf: incompatibleURL)) as! [String: Any]
+            futureObject["schemaVersion"] = PadProfile.currentSchemaVersion + 1
+            let futureData = try JSONSerialization.data(withJSONObject: futureObject)
+            try futureData.write(to: incompatibleURL, options: .atomic)
+            do {
+                try incompatible.save(tooNewProfile)
+                expect(false, "unsupported newer schema cannot be silently overwritten")
+            } catch {
+                expect((try? Data(contentsOf: incompatibleURL)) == futureData, "failed migration preserves unsupported configuration bytes")
+            }
+
+            let concurrent = ProfileStore(rootURL: concurrentRoot)
+            try concurrent.save(PadProfile.starter(named: "Concurrent"))
+            let failures = LockedFailureCounter()
+            DispatchQueue.concurrentPerform(iterations: 8) { index in
+                var revision = PadProfile.starter(named: "Concurrent")
+                revision.pages[0].name = "Writer \(index)"
+                do {
+                    try ProfileStore(rootURL: concurrentRoot).save(revision)
+                } catch {
+                    failures.increment()
+                }
+            }
+            let concurrentResult = try concurrent.load(named: "Concurrent").profile
+            expect(failures.value == 0, "concurrent profile writers serialize successfully")
+            expect(concurrentResult.pages[0].name.hasPrefix("Writer "), "concurrent profile writes leave a valid complete profile")
+
+            let rotating = ProfileStore(rootURL: rotationRoot)
+            var rotatingProfile = PadProfile.starter(named: "Rotating")
+            try rotating.save(rotatingProfile)
+            for index in 0..<14 {
+                rotatingProfile.pages[0].name = "Revision \(index)"
+                try rotating.save(rotatingProfile)
+            }
+            let rotatingSnapshotCount = try rotating.snapshotCount()
+            expect(rotatingSnapshotCount == ProfileStore.automaticSnapshotLimit, "automatic profile backups stay within the rotating limit")
+            expect(!FileManager.default.fileExists(atPath: executionMarker.path), "backup round-trip leaves executable configuration dormant")
+        } catch {
+            expect(false, "configuration durability and portable backup checks complete: \(error)")
+        }
     }
 
     private static func testLegacyControlDecoding() {
