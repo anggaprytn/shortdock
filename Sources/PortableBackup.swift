@@ -44,6 +44,7 @@ struct PortableBackupPreview: Identifiable {
     let profiles: [PortableProfilePreview]
     let preferences: PortableAppPreferences
     let agentRadarSessionCount: Int?
+    let externalConnectionCount: Int
 
     var artworkCount: Int { profiles.reduce(0) { $0 + $1.artworkCount } }
     var shellCommandCount: Int { profiles.reduce(0) { $0 + $1.shellCommandCount } }
@@ -243,6 +244,15 @@ enum PortableBackupArchive {
             } else {
                 agentRadarSessionCount = nil
             }
+            let connectionsURL = staging.appendingPathComponent("Connections.json")
+            let externalConnectionCount: Int
+            if fileManager.fileExists(atPath: connectionsURL.path) {
+                let archive = try JSONDecoder().decode(ExternalConnectionArchive.self, from: Data(contentsOf: connectionsURL))
+                try archive.validate()
+                externalConnectionCount = archive.connections.count
+            } else {
+                externalConnectionCount = 0
+            }
             let profilesDirectory = staging.appendingPathComponent("Profiles", isDirectory: true)
             guard fileManager.fileExists(atPath: profilesDirectory.path) else {
                 throw PortableBackupError.invalidArchive("the Profiles directory is missing")
@@ -260,7 +270,8 @@ enum PortableBackupArchive {
                 schemaVersion: manifest.schemaVersion,
                 profiles: summaries,
                 preferences: preferences,
-                agentRadarSessionCount: agentRadarSessionCount
+                agentRadarSessionCount: agentRadarSessionCount,
+                externalConnectionCount: externalConnectionCount
             )
             return PortableBackupInspection(preview: preview, preferences: preferences, stagingDirectoryURL: staging)
         } catch {

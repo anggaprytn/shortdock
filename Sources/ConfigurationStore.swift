@@ -35,6 +35,7 @@ struct LoadedProfile {
 struct PortableConfigurationCopy {
     let profileNames: [String]
     let includesAgentRadarArchive: Bool
+    let externalConnectionCount: Int
 }
 
 /// A process-local recursive lock plus a file lock keeps all ShortDock
@@ -257,7 +258,30 @@ final class ProfileStore {
             } else {
                 includesAgentRadarArchive = false
             }
-            return PortableConfigurationCopy(profileNames: names, includesAgentRadarArchive: includesAgentRadarArchive)
+
+            let connectionsURL = rootURL.appendingPathComponent("Connections.json")
+            let connectionArchive: ExternalConnectionArchive
+            if fileManager.fileExists(atPath: connectionsURL.path) {
+                let values = try connectionsURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    throw PortableBackupError.unsafeEntry(connectionsURL.lastPathComponent)
+                }
+                connectionArchive = try JSONDecoder().decode(ExternalConnectionArchive.self, from: Data(contentsOf: connectionsURL))
+                try connectionArchive.validate()
+            } else {
+                connectionArchive = ExternalConnectionArchive()
+            }
+            let connectionEncoder = JSONEncoder()
+            connectionEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try AtomicConfigurationFile.replace(
+                connectionEncoder.encode(connectionArchive),
+                at: destination.appendingPathComponent("Connections.json")
+            )
+            return PortableConfigurationCopy(
+                profileNames: names,
+                includesAgentRadarArchive: includesAgentRadarArchive,
+                externalConnectionCount: connectionArchive.connections.count
+            )
         }
     }
 
@@ -311,6 +335,21 @@ final class ProfileStore {
             } else {
                 stagedRadarData = nil
             }
+            let stagedConnectionsURL = inspection.stagingDirectoryURL.appendingPathComponent("Connections.json")
+            let stagedConnectionsData: Data
+            if fileManager.fileExists(atPath: stagedConnectionsURL.path) {
+                do {
+                    let data = try Data(contentsOf: stagedConnectionsURL)
+                    let archive = try JSONDecoder().decode(ExternalConnectionArchive.self, from: data)
+                    try archive.validate()
+                    stagedConnectionsData = data
+                } catch {
+                    try? fileManager.removeItem(at: importedProfiles)
+                    throw ConfigurationStorageError.interruptedRestore("the external connection settings could not be validated: \(error.localizedDescription)")
+                }
+            } else {
+                stagedConnectionsData = try JSONEncoder().encode(ExternalConnectionArchive())
+            }
             let radarURL = rootURL.appendingPathComponent("AgentRadar.json")
             let oldRadarData: Data?
             if fileManager.fileExists(atPath: radarURL.path) {
@@ -327,6 +366,23 @@ final class ProfileStore {
                 }
             } else {
                 oldRadarData = nil
+            }
+            let connectionsURL = rootURL.appendingPathComponent("Connections.json")
+            let oldConnectionsData: Data?
+            if fileManager.fileExists(atPath: connectionsURL.path) {
+                let values = try connectionsURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    try? fileManager.removeItem(at: importedProfiles)
+                    throw ConfigurationStorageError.interruptedRestore("the current external connection settings are not a regular file and were left untouched")
+                }
+                do {
+                    oldConnectionsData = try Data(contentsOf: connectionsURL)
+                } catch {
+                    try? fileManager.removeItem(at: importedProfiles)
+                    throw ConfigurationStorageError.interruptedRestore("the current external connection settings could not be preserved: \(error.localizedDescription)")
+                }
+            } else {
+                oldConnectionsData = nil
             }
             let hadProfiles = fileManager.fileExists(atPath: profilesURL.path)
             var profilesInstalled = false
@@ -352,6 +408,7 @@ final class ProfileStore {
                 } else if fileManager.fileExists(atPath: radarURL.path) {
                     try fileManager.removeItem(at: radarURL)
                 }
+                try AtomicConfigurationFile.replace(stagedConnectionsData, at: connectionsURL)
                 try synchronizeDirectory(rootURL)
             } catch {
                 do {
@@ -373,6 +430,11 @@ final class ProfileStore {
                         try AtomicConfigurationFile.replace(oldRadarData, at: radarURL)
                     } else if fileManager.fileExists(atPath: radarURL.path) {
                         try fileManager.removeItem(at: radarURL)
+                    }
+                    if let oldConnectionsData {
+                        try AtomicConfigurationFile.replace(oldConnectionsData, at: connectionsURL)
+                    } else if fileManager.fileExists(atPath: connectionsURL.path) {
+                        try fileManager.removeItem(at: connectionsURL)
                     }
                     try? fileManager.removeItem(at: importedProfiles)
                 } catch {
@@ -486,6 +548,16 @@ final class ProfileStore {
             let agentRadarURL = rootURL.appendingPathComponent("AgentRadar.json")
             if fileManager.fileExists(atPath: agentRadarURL.path) {
                 try fileManager.copyItem(at: agentRadarURL, to: staging.appendingPathComponent("AgentRadar.json"))
+            }
+            let connectionsURL = rootURL.appendingPathComponent("Connections.json")
+            if fileManager.fileExists(atPath: connectionsURL.path) {
+                let values = try connectionsURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    throw PortableBackupError.unsafeEntry(connectionsURL.lastPathComponent)
+                }
+                let archive = try JSONDecoder().decode(ExternalConnectionArchive.self, from: Data(contentsOf: connectionsURL))
+                try archive.validate()
+                try fileManager.copyItem(at: connectionsURL, to: staging.appendingPathComponent("Connections.json"))
             }
             try AtomicConfigurationFile.replace(try Self.encode(preferences), at: staging.appendingPathComponent("Preferences.json"))
             let metadata = AutomaticSnapshotMetadata(

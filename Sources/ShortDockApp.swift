@@ -80,6 +80,7 @@ struct MainView: View {
     @State private var customLiveTileDraftSlot = ""
     @State private var networkProbeHostDraft = ""
     @State private var networkProbeHostDraftSlot = ""
+    @State private var showingConnections = false
 
     init(model: AppModel, initialShellSettingsExpanded: Bool = false) {
         _model = ObservedObject(wrappedValue: model)
@@ -267,6 +268,17 @@ struct MainView: View {
                 Label("Activity", systemImage: "waveform.path")
             }
             .help("Open device events and Agent Radar diagnostics")
+
+            Button {
+                showingConnections = true
+            } label: {
+                Label("Connections", systemImage: "link")
+            }
+            .sheet(isPresented: $showingConnections) {
+                ExternalConnectionsView(model: model)
+                    .frame(width: 640, height: 500)
+            }
+            .help("Manage authenticated Live Tile connections")
 
             AppearanceMenu(selection: Binding(
                 get: { appearanceValue },
@@ -681,6 +693,8 @@ struct MainView: View {
                 staticArtworkEditor
             case .spotifyNowPlaying:
                 spotifyNowPlayingDisplayEditor
+            case .coolifyDeployments:
+                coolifyDeploymentsDisplayEditor
             case .agentRadar:
                 agentRadarDisplayEditor
             case .tokensToday:
@@ -692,6 +706,42 @@ struct MainView: View {
             case .customLiveTile:
                 customLiveTileEditor
             }
+        }
+    }
+
+    private var coolifyDeploymentsDisplayEditor: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if model.externalConnections.isEmpty {
+                Label("Add a Coolify connection to start deployment monitoring.", systemImage: "link.badge.plus")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Manage Connections") { showingConnections = true }
+                    .buttonStyle(.bordered)
+            } else {
+                Picker("Connection", selection: Binding(
+                    get: { selected.coolifyConnectionID ?? "" },
+                    set: { model.setCoolifyConnection($0.isEmpty ? nil : $0, for: model.selectedControlID) }
+                )) {
+                    Text("Not configured").tag("")
+                    ForEach(model.externalConnections) { connection in
+                        Text(connection.name).tag(connection.id)
+                    }
+                }
+                if let connectionID = selected.coolifyConnectionID {
+                    Text(model.coolifyConnectionStatusSummary(for: connectionID))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("Manage Connections") { showingConnections = true }
+                        .buttonStyle(.link)
+                } else {
+                    Text("Choose a shared connection for this key.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("Failures remain visible until this key is pressed. The key keeps its configured action.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -1625,6 +1675,192 @@ private struct AppearanceMenu: View {
 }
 
 @MainActor
+private struct ExternalConnectionsView: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedConnectionID: String?
+    @State private var name = "Coolify"
+    @State private var instanceURL = ""
+    @State private var pollingIntervalSeconds = ExternalConnectionConfiguration.defaultPollingIntervalSeconds
+    @State private var token = ""
+    @State private var isTesting = false
+    @State private var statusMessage: String?
+    @State private var statusIsError = false
+
+    private var draftConfiguration: ExternalConnectionConfiguration {
+        ExternalConnectionConfiguration(
+            id: selectedConnectionID ?? "connection-test-\(UUID().uuidString)",
+            provider: .coolify,
+            name: name,
+            instanceURL: instanceURL,
+            pollingIntervalSeconds: pollingIntervalSeconds
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Connections")
+                        .font(.title2.weight(.semibold))
+                    Text("Authenticated providers shared by Live Tiles.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("New Coolify") { beginNewConnection() }
+                    .buttonStyle(.bordered)
+            }
+
+            if !model.externalConnections.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 7) {
+                        ForEach(model.externalConnections) { connection in
+                            Button {
+                                load(connection)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(connection.name).font(.callout.weight(.semibold))
+                                    Text(connection.instanceURL).font(.caption).lineLimit(1)
+                                }
+                                .frame(width: 150, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    selectedConnectionID == connection.id
+                                        ? Color.accentColor.opacity(0.16)
+                                        : Color(nsColor: .controlBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+            }
+
+            Form {
+                TextField("Connection name", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Instance URL", text: $instanceURL, prompt: Text("https://coolify.example.com"))
+                    .textFieldStyle(.roundedBorder)
+                SecureField(
+                    selectedConnectionID == nil ? "API token" : "Replace API token (leave blank to keep the saved token)",
+                    text: $token
+                )
+                .textFieldStyle(.roundedBorder)
+                Stepper(
+                    "Polling interval · \(pollingIntervalSeconds) seconds",
+                    value: $pollingIntervalSeconds,
+                    in: ExternalConnectionConfiguration.minimumPollingIntervalSeconds...ExternalConnectionConfiguration.maximumPollingIntervalSeconds,
+                    step: 5
+                )
+            }
+            .formStyle(.grouped)
+            .frame(height: 210)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Connection status")
+                    .font(.callout.weight(.semibold))
+                if let selectedConnectionID {
+                    Text(model.coolifyConnectionStatusSummary(for: selectedConnectionID))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Not saved")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Text("Use a Coolify API token with read permission only and access to the applications you want to monitor. Leave read:sensitive, write, delete, and deploy off. ShortDock only sends GET requests.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let statusMessage {
+                Text(statusMessage)
+                    .font(.callout)
+                    .foregroundStyle(statusIsError ? Color.red : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 0)
+            HStack {
+                Button("Test Connection") { testConnection() }
+                    .disabled(isTesting)
+                if isTesting { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { saveConnection() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .onAppear {
+            if let first = model.externalConnections.first { load(first) }
+        }
+    }
+
+    private func beginNewConnection() {
+        selectedConnectionID = nil
+        name = "Coolify"
+        instanceURL = ""
+        pollingIntervalSeconds = ExternalConnectionConfiguration.defaultPollingIntervalSeconds
+        token = ""
+        statusMessage = nil
+        statusIsError = false
+    }
+
+    private func load(_ connection: ExternalConnectionConfiguration) {
+        selectedConnectionID = connection.id
+        name = connection.name
+        instanceURL = connection.instanceURL
+        pollingIntervalSeconds = connection.pollingIntervalSeconds
+        token = ""
+        statusMessage = nil
+        statusIsError = false
+    }
+
+    private func testConnection() {
+        let configuration = draftConfiguration
+        isTesting = true
+        statusMessage = nil
+        statusIsError = false
+        Task { @MainActor in
+            defer { isTesting = false }
+            do {
+                let result = try await model.testCoolifyConnection(configuration: configuration, token: token)
+                statusMessage = "Connection verified · \(result.accessibleApplicationCount) application(s) accessible · \(result.activeDeploymentCount) active deployment(s)."
+            } catch {
+                statusMessage = error.localizedDescription
+                statusIsError = true
+            }
+        }
+    }
+
+    private func saveConnection() {
+        do {
+            let saved = try model.saveCoolifyConnection(
+                id: selectedConnectionID,
+                name: name,
+                instanceURL: instanceURL,
+                pollingIntervalSeconds: pollingIntervalSeconds,
+                token: token
+            )
+            selectedConnectionID = saved.id
+            token = ""
+            statusMessage = "Saved · API token stored in macOS Keychain."
+            statusIsError = false
+        } catch {
+            statusMessage = error.localizedDescription
+            statusIsError = true
+        }
+    }
+}
+
+@MainActor
 private struct PortableBackupImportSheet: View {
     let preview: PortableBackupPreview
     let onCancel: () -> Void
@@ -1684,10 +1920,11 @@ private struct PortableBackupImportSheet: View {
                         "Agent Radar history",
                         value: preview.agentRadarSessionCount.map { "\($0) session(s)" } ?? "Not included"
                     )
+                    LabeledContent("Provider connections", value: "\(preview.externalConnectionCount)")
                 }
             }
 
-            Text("Import replaces the current profiles, pages, mappings, artwork, and preferences. A recovery snapshot will be created first. Shell actions are stored without running. Custom Live Tile commands stay paused after import until you start them.")
+            Text("Import replaces profiles, pages, mappings, artwork, preferences, and provider connection settings. A recovery snapshot will be created first. API tokens stay in macOS Keychain and must be re-entered if they are unavailable. Shell actions are stored without running. Custom Live Tile commands stay paused after import until you start them.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 

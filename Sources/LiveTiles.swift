@@ -18,6 +18,7 @@ struct LiveTilePayload: Equatable, Sendable {
     let systemStats: SystemStatsMetrics?
     let network: NetworkLiveMetrics?
     let spotify: SpotifyNowPlayingSnapshot?
+    let coolify: CoolifyRadarSnapshot?
 
     init(
         version: Int = 1,
@@ -26,7 +27,8 @@ struct LiveTilePayload: Equatable, Sendable {
         status: LiveTileStatus? = nil,
         systemStats: SystemStatsMetrics? = nil,
         network: NetworkLiveMetrics? = nil,
-        spotify: SpotifyNowPlayingSnapshot? = nil
+        spotify: SpotifyNowPlayingSnapshot? = nil,
+        coolify: CoolifyRadarSnapshot? = nil
     ) {
         self.version = version
         self.value = value
@@ -35,6 +37,7 @@ struct LiveTilePayload: Equatable, Sendable {
         self.systemStats = systemStats
         self.network = network
         self.spotify = spotify
+        self.coolify = coolify
     }
 }
 
@@ -112,6 +115,7 @@ enum LiveTileSourceKey: Hashable {
     case network(NetworkLiveTileConfiguration)
     case custom(CustomLiveTileConfiguration)
     case spotifyNowPlaying
+    case coolify(String)
 
     var interval: TimeInterval {
         switch self {
@@ -120,17 +124,24 @@ enum LiveTileSourceKey: Hashable {
         case .network: return NetworkLiveTileSampler.throughputRefreshInterval
         case .custom(let configuration): return TimeInterval(configuration.refreshIntervalSeconds)
         case .spotifyNowPlaying: return SpotifyNowPlayingProvider.refreshInterval
+        case .coolify: return TimeInterval(ExternalConnectionConfiguration.defaultPollingIntervalSeconds)
         }
     }
 
-    var dataSource: any LiveTileDataSource {
+    var dataSource: (any LiveTileDataSource)? {
         switch self {
         case .tokensToday: return TokscaleLiveTileDataSource()
         case .systemStats: return SystemStatsLiveTileDataSource()
         case .network(let configuration): return NetworkLiveTileDataSource(configuration: configuration)
         case .custom(let configuration): return CustomLiveTileDataSource(configuration: configuration)
         case .spotifyNowPlaying: return SpotifyNowPlayingDataSource()
+        case .coolify: return nil
         }
+    }
+
+    var isExternallyPolled: Bool {
+        if case .coolify = self { return true }
+        return false
     }
 }
 

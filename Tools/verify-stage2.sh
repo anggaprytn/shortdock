@@ -17,7 +17,10 @@ swiftc \
   -framework CoreAudio \
   -framework Network \
   -framework ApplicationServices \
+  -framework Security \
   "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/ExternalConnections.swift" \
+  "$ROOT_DIR/Sources/CoolifyDeploymentRadar.swift" \
   "$ROOT_DIR/Sources/ConfigurationStore.swift" \
   "$ROOT_DIR/Sources/PortableBackup.swift" \
   "$ROOT_DIR/Sources/AgentRadar.swift" \

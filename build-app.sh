@@ -24,6 +24,7 @@ swiftc \
   -framework IOKit \
   -framework CoreFoundation \
   -framework UniformTypeIdentifiers \
+  -framework Security \
   "$ROOT_DIR"/Sources/*.swift \
   -o "$CONTENTS/MacOS/ShortDock"
 

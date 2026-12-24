@@ -77,6 +77,7 @@ enum RotaryPreset: String, Codable, CaseIterable, Identifiable {
 enum DisplayKind: String, Codable, CaseIterable, Identifiable {
     case staticArtwork
     case spotifyNowPlaying
+    case coolifyDeployments
     case agentRadar
     case tokensToday
     case systemStats
@@ -89,6 +90,7 @@ enum DisplayKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .staticArtwork: return "Static artwork"
         case .spotifyNowPlaying: return "Spotify Now Playing"
+        case .coolifyDeployments: return "Coolify Deployments"
         case .agentRadar: return "Agent Radar"
         case .tokensToday: return "Tokens Today"
         case .systemStats: return "System Stats"
@@ -257,13 +259,14 @@ struct ControlProfile: Codable, Equatable, Identifiable {
     var systemMediaKey: SystemMediaKeyAction = .playPause
     var iconFilename: String? = nil
     var display: DisplayKind = .staticArtwork
+    var coolifyConnectionID: String? = nil
     var systemStats = SystemStatsConfiguration.defaults
     var network = NetworkLiveTileConfiguration.defaults
     var customLiveTile = CustomLiveTileConfiguration()
 
     private enum CodingKeys: String, CodingKey {
         case id, title, action, shortcut, appPath, shellCommand, shellTimeoutSeconds, systemMediaKey, iconFilename
-        case display, systemStats, network, customLiveTile
+        case display, coolifyConnectionID, systemStats, network, customLiveTile
         // Read-only aliases used by profiles saved before display selection was unified.
         case agentRadarEnabled, liveTile
     }
@@ -279,6 +282,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         systemMediaKey: SystemMediaKeyAction = .playPause,
         iconFilename: String? = nil,
         display: DisplayKind = .staticArtwork,
+        coolifyConnectionID: String? = nil,
         systemStats: SystemStatsConfiguration = .defaults,
         network: NetworkLiveTileConfiguration = .defaults,
         customLiveTile: CustomLiveTileConfiguration = CustomLiveTileConfiguration()
@@ -293,6 +297,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         self.systemMediaKey = systemMediaKey
         self.iconFilename = iconFilename
         self.display = display
+        self.coolifyConnectionID = coolifyConnectionID
         self.systemStats = systemStats
         self.network = network
         self.customLiveTile = customLiveTile
@@ -317,6 +322,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
             ?? CustomLiveTileConfiguration()
 
         let savedDisplay = (try? values.decodeIfPresent(DisplayKind.self, forKey: .display)) ?? nil
+        coolifyConnectionID = try values.decodeIfPresent(String.self, forKey: .coolifyConnectionID)
         if let savedDisplay {
             display = savedDisplay
         } else {
@@ -346,6 +352,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         if action == .systemMediaKey { try values.encode(systemMediaKey, forKey: .systemMediaKey) }
         try values.encodeIfPresent(iconFilename, forKey: .iconFilename)
         try values.encode(display, forKey: .display)
+        try values.encodeIfPresent(coolifyConnectionID, forKey: .coolifyConnectionID)
         if systemStats != .defaults {
             try values.encode(systemStats, forKey: .systemStats)
         }
