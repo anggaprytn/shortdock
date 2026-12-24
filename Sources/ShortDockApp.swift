@@ -155,13 +155,23 @@ struct MainView: View {
             Divider().padding(.top, 12)
             HStack(spacing: 8) {
                 Circle()
-                    .fill(model.device.isConnected ? Color.green : Color.secondary.opacity(0.8))
+                    .fill(model.hasConfiguredKeyboardShortcuts
+                          ? (model.inputPermissionStatus.canPostEvents ? Color.green : Color.orange)
+                          : (model.device.isConnected ? Color.green : Color.secondary.opacity(0.8)))
                     .frame(width: 7, height: 7)
-                Text(model.activity)
+                Text(model.hasConfiguredKeyboardShortcuts
+                     ? (model.inputPermissionStatus.canPostEvents
+                        ? "Keyboard shortcuts ready"
+                        : model.inputPermissionStatus.eventPostingFailureMessage)
+                     : model.activity)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if model.hasConfiguredKeyboardShortcuts && !model.inputPermissionStatus.canPostEvents {
+                    Button("Open Accessibility settings") { model.openAccessibilitySettings() }
+                        .buttonStyle(.link)
+                }
             }
             .padding(.top, 10)
         }
@@ -369,7 +379,9 @@ struct MainView: View {
 
             if let knob = selectedKnobNumber {
                 rotaryPresetEditor(for: knob)
-                if knob == 2 { systemVolumeFeedbackEditor }
+                if model.profile.controls.values.contains(where: { $0.action == .systemMediaKey && $0.systemMediaKey.isVolumeAction }) {
+                    systemVolumeFeedbackEditor
+                }
             }
 
             inspectorSection(title: "Action") {
@@ -472,6 +484,9 @@ struct MainView: View {
                     set: { value in model.updateControl(model.selectedControlID) { $0.shortcut = value } }
                 ))
                 .textFieldStyle(.roundedBorder)
+                Text("Requires macOS keyboard event-posting access. This permission is used only by keyboard shortcut actions.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 Text("Use ⌘, ⇧, ⌥, or ⌃ with a letter, number, arrow, or F key.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -480,7 +495,7 @@ struct MainView: View {
             }
         case .systemMediaKey:
             VStack(alignment: .leading, spacing: 7) {
-                Picker("Media key", selection: Binding(
+                Picker("Preset action", selection: Binding(
                     get: { selected.systemMediaKey },
                     set: { value in model.updateControl(model.selectedControlID) { $0.systemMediaKey = value } }
                 )) {
@@ -494,8 +509,6 @@ struct MainView: View {
                 Text(systemMediaKeyDescription(selected.systemMediaKey))
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Button("Open Accessibility settings") { model.openAccessibilitySettings() }
-                    .buttonStyle(.link)
             }
         case .launchApp:
             HStack(spacing: 10) {
@@ -924,9 +937,9 @@ struct MainView: View {
     private func systemMediaKeyDescription(_ action: SystemMediaKeyAction) -> String {
         switch action {
         case .previousTrack, .playPause, .nextTrack:
-            return "Sends macOS media controls to the active media player, such as Spotify."
+            return "Sends Spotify its supported AppleScript playback command. macOS may ask ShortDock for Automation access to Spotify."
         case .volumeDown, .toggleMute, .volumeUp:
-            return "Uses the native macOS volume keys and HUD. macOS handles outputs without adjustable volume."
+            return "Adjusts the default output with Core Audio. Each rotary detent changes 2% of the full range; no desktop HUD is used."
         }
     }
 
@@ -1421,6 +1434,34 @@ struct ActivityView: View {
                         Text("Successful HID writes do not confirm physical rendering.")
                             .font(.callout)
                             .foregroundStyle(.tertiary)
+                    }
+
+                    if model.hasConfiguredKeyboardShortcuts {
+                        activitySection(title: "Keyboard shortcut permission") {
+                            HStack(spacing: 14) {
+                                Label(
+                                    model.inputPermissionStatus.accessibilityTrusted ? "AXIsProcessTrusted: true" : "AXIsProcessTrusted: false",
+                                    systemImage: model.inputPermissionStatus.accessibilityTrusted ? "checkmark.circle.fill" : "xmark.circle.fill"
+                                )
+                                .foregroundStyle(model.inputPermissionStatus.accessibilityTrusted ? Color.green : Color.orange)
+                                Label(
+                                    model.inputPermissionStatus.canPostEvents ? "Event posting: allowed" : "Event posting: blocked",
+                                    systemImage: model.inputPermissionStatus.canPostEvents ? "checkmark.circle.fill" : "xmark.circle.fill"
+                                )
+                                .foregroundStyle(model.inputPermissionStatus.canPostEvents ? Color.green : Color.orange)
+                            }
+                            .font(.callout)
+                            Text("Bundle: \(Bundle.main.bundleIdentifier ?? "unknown")")
+                                .font(.system(.callout, design: .monospaced))
+                                .textSelection(.enabled)
+                            Text("Executable: \(Bundle.main.executableURL?.path ?? "unknown")")
+                                .font(.system(.callout, design: .monospaced))
+                                .textSelection(.enabled)
+                            if !model.inputPermissionStatus.canPostEvents {
+                                Button("Open Accessibility settings") { model.openAccessibilitySettings() }
+                                    .buttonStyle(.link)
+                            }
+                        }
                     }
 
                     activitySection(title: "Agent Radar benchmark") {

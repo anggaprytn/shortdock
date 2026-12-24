@@ -104,7 +104,8 @@ struct Stage2Checks {
         testThreePageProfileMigration()
         testPageSpecificAndGlobalControls()
         testRotaryPresetsAndCustomization()
-        testNativeMediaKeyBursts()
+        testSpotifyPlaybackScripts()
+        testSystemVolumeControlMath()
         testSystemVolumeFeedback()
         testPageTransitionSafety()
         testBlankLCDArtwork()
@@ -268,9 +269,9 @@ struct Stage2Checks {
             expect(profile.control("knob1CW", pageID: "page1") == profile.control("knob1CW", pageID: "page3"), "rotary presets remain global across physical pages")
 
             profile.applyRotaryPreset(.systemVolume, toKnob: 2)
-            expect(profile.control("knob2CCW").systemMediaKey == .volumeDown, "System Volume CCW maps to native volume down")
+            expect(profile.control("knob2CCW").systemMediaKey == .volumeDown, "System Volume CCW maps to Core Audio volume down")
             expect(profile.control("knob2Press").systemMediaKey == .toggleMute, "System Volume press maps to native mute toggle")
-            expect(profile.control("knob2CW").systemMediaKey == .volumeUp, "System Volume CW maps to native volume up")
+            expect(profile.control("knob2CW").systemMediaKey == .volumeUp, "System Volume CW maps to Core Audio volume up")
 
             profile.applyRotaryPreset(.workspaceNavigation, toKnob: 3)
             expect(profile.control("knob3CCW").shortcut == "⌃←", "Workspace Navigation CCW uses previous desktop shortcut")
@@ -303,54 +304,48 @@ struct Stage2Checks {
         }
     }
 
-    @MainActor
-    private static func testNativeMediaKeyBursts() {
-        let volumeUp = SystemMediaKeyEventDescriptor.eventPair(for: .volumeUp)
-        let volumeDown = SystemMediaKeyEventDescriptor.eventPair(for: .volumeDown)
-        let mute = SystemMediaKeyEventDescriptor.eventPair(for: .toggleMute)
-        let previous = SystemMediaKeyEventDescriptor.eventPair(for: .previousTrack)
-        expect(volumeUp.down.data1 == 0x0A00 && volumeUp.up.data1 == 0x0B00, "volume up encodes native key down and up edges")
-        expect(volumeDown.down.data1 == 0x10A00 && volumeDown.up.data1 == 0x10B00, "volume down encodes native key down and up edges")
-        expect(mute.down.keyCode == 7 && previous.down.keyCode == 18, "mute and Spotify use native media key codes")
-        expect(volumeUp.down.data2 == -1, "native media key event retains auxiliary event data")
+    private static func testSystemVolumeControlMath() {
+        expect(SystemMediaKeyAction.volumeUp.isVolumeAction, "volume actions are identified for LCD feedback")
+        expect(SystemMediaKeyAction.toggleMute.isVolumeAction, "mute actions use the same LCD feedback path")
+        expect(!SystemMediaKeyAction.playPause.isVolumeAction, "Spotify playback does not show volume feedback")
+        expect(abs(SystemVolumeController.adjustedScalar(0.50, byDetents: 1) - 0.52) < 0.0001, "one clockwise detent adjusts two percent of full scale")
+        expect(abs(SystemVolumeController.adjustedScalar(0.50, byDetents: -1) - 0.48) < 0.0001, "one counterclockwise detent adjusts two percent of full scale")
+        expect(SystemVolumeController.adjustedScalar(0.99, byDetents: 1) == 1, "volume adjustment clamps at the output maximum")
+        expect(SystemVolumeController.adjustedScalar(0.01, byDetents: -1) == 0, "volume adjustment clamps at silence")
 
-        let eventCreationStart = DispatchTime.now().uptimeNanoseconds
-        var createdEvents = 0
-        for _ in 0..<2_000 {
-            if SystemMediaKeyEventFactory.make(volumeUp.down) != nil { createdEvents += 1 }
-        }
-        let eventCreationNanoseconds = DispatchTime.now().uptimeNanoseconds - eventCreationStart
-        print(String(format: "Native media key event construction: 2,000 events in %.3f ms", Double(eventCreationNanoseconds) / 1_000_000))
-        expect(createdEvents == 2_000, "native media key events construct on the installed macOS runtime")
-
-        var accumulator = SystemMediaKeyBurstAccumulator()
-        accumulator.append(.volumeDown)
-        accumulator.append(.volumeDown)
-        accumulator.append(.volumeDown)
-        accumulator.append(.volumeUp)
-        accumulator.append(.volumeUp)
-        accumulator.append(.volumeDown)
-        let reversed = accumulator.drain()
-        expect(reversed == [
-            SystemMediaKeyBurst(action: .volumeDown, count: 3),
-            SystemMediaKeyBurst(action: .volumeUp, count: 2),
-            SystemMediaKeyBurst(action: .volumeDown, count: 1),
-        ], "rapid direction reversal keeps every volume detent in order")
-        expect(accumulator.drain().isEmpty, "native media burst queue drains without delayed replay")
-
-        var rapid = SystemMediaKeyBurstAccumulator()
+        var scalar: Float32 = 0.5
         let started = DispatchTime.now().uptimeNanoseconds
-        for index in 0..<10_000 {
-            rapid.append(index < 7_000 ? .volumeDown : .volumeUp)
+        for _ in 0..<10_000 { scalar = SystemVolumeController.adjustedScalar(scalar, byDetents: -1) }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+        print(String(format: "Core Audio rotary math: 10,000 ordered detents in %.3f ms", elapsed))
+        expect(scalar == 0, "continuous volume detents remain ordered and bounded")
+    }
+
+    @MainActor
+    private static func testSpotifyPlaybackScripts() {
+        let commands: [(SystemMediaKeyAction, String)] = [
+            (.previousTrack, "tell application \"Spotify\" to previous track"),
+            (.playPause, "tell application \"Spotify\" to playpause"),
+            (.nextTrack, "tell application \"Spotify\" to next track"),
+        ]
+        let spotifyInstalled = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.spotify.client") != nil
+        var compiledScripts = 0
+        for (action, expectedSource) in commands {
+            let source = MacroRunner.spotifyScriptSource(for: action)
+            expect(source == expectedSource, "Spotify \(action.title) uses its supported AppleScript command")
+            if spotifyInstalled,
+               let source,
+               let script = NSAppleScript(source: source) {
+                var errorInfo: NSDictionary?
+                let compiled = script.compileAndReturnError(&errorInfo)
+                expect(compiled, "Spotify \(action.title) AppleScript compiles without sending an event")
+                if compiled { compiledScripts += 1 }
+            }
         }
-        let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - started
-        let measured = rapid.drain()
-        let elapsedMilliseconds = Double(elapsedNanoseconds) / 1_000_000
-        print(String(format: "Rotary burst accumulation: 10,000 detents in %.3f ms", elapsedMilliseconds))
-        expect(measured == [
-            SystemMediaKeyBurst(action: .volumeDown, count: 7_000),
-            SystemMediaKeyBurst(action: .volumeUp, count: 3_000),
-        ], "fast rotary bursts retain all 10,000 detents across a reversal")
+        print(spotifyInstalled
+              ? "Spotify AppleScript syntax checks: \(compiledScripts)/3 compiled without playback events"
+              : "Spotify AppleScript syntax compilation skipped; Spotify is not installed")
+        expect(MacroRunner.spotifyScriptSource(for: .volumeUp) == nil, "volume actions never construct AppleScript or native media events")
     }
 
     @MainActor
@@ -381,10 +376,10 @@ struct Stage2Checks {
         expect(session.hasExpired(at: 13.5), "LCD feedback expires at the reset deadline")
         expect(session.slot != LCDArtworkSlot(profileID: "Work", pageID: "page2", keyID: "key3"), "volume feedback remains isolated to its physical page")
 
-        expect(SystemVolumeFeedbackReader.percent(from: 0) == 0, "Core Audio zero scalar maps to zero percent")
-        expect(SystemVolumeFeedbackReader.percent(from: 1) == 100, "Core Audio full scalar maps to one hundred percent")
-        expect(SystemVolumeFeedbackReader.percent(from: 1.5) == 100, "Core Audio values are clamped for LCD output")
-        expect(SystemVolumeFeedbackReader.percent(from: .nan) == nil, "invalid Core Audio values are treated as unavailable")
+        expect(SystemVolumeController.percent(from: 0) == 0, "Core Audio zero scalar maps to zero percent")
+        expect(SystemVolumeController.percent(from: 1) == 100, "Core Audio full scalar maps to one hundred percent")
+        expect(SystemVolumeController.percent(from: 1.5) == 100, "Core Audio values are clamped for LCD output")
+        expect(SystemVolumeController.percent(from: .nan) == nil, "invalid Core Audio values are treated as unavailable")
 
         guard let normal = SystemVolumeFeedbackRenderer.makeBitmap(
             state: SystemVolumeFeedbackState(volumePercent: 42, isMuted: false)
@@ -402,7 +397,7 @@ struct Stage2Checks {
         expect(updated != normalFingerprint, "actual volume changes produce a refreshed LCD frame")
         var actualState = SystemVolumeFeedbackState.unavailable
         let readStartedAt = DispatchTime.now().uptimeNanoseconds
-        for _ in 0..<100 { actualState = SystemVolumeFeedbackReader.read() }
+        for _ in 0..<100 { actualState = SystemVolumeController.read() }
         let readDuration = Double(DispatchTime.now().uptimeNanoseconds - readStartedAt) / 1_000_000
         print(String(format: "Core Audio volume reads: 100 in %.3f ms", readDuration))
         print("System volume read available: \(actualState.volumePercent != nil) · mute state available: \(actualState.isMuted != nil)")
@@ -1107,6 +1102,20 @@ struct Stage2Checks {
 
         let rotation = HIDInputParser.parse(report(code: 0x61, state: 0))
         expect(rotation?.controlID == "knob3CW" && rotation?.isDown == true, "encoder clockwise detent")
+
+        let rotaryMappings: [(UInt8, String)] = [
+            (0x90, "knob1CCW"), (0x33, "knob1Press"), (0x91, "knob1CW"),
+            (0x50, "knob2CCW"), (0x35, "knob2Press"), (0x51, "knob2CW"),
+            (0x60, "knob3CCW"), (0x34, "knob3Press"), (0x61, "knob3CW"),
+        ]
+        for (code, expectedControl) in rotaryMappings {
+            let parsed = HIDInputParser.parse(report(code: code, state: 1))
+            expect(parsed?.controlID == expectedControl, "raw rotary code 0x\(String(code, radix: 16)) maps to \(expectedControl)")
+        }
+        for (code, expectedControl) in [(UInt8(0x33), "knob1Press"), (0x35, "knob2Press"), (0x34, "knob3Press")] {
+            let released = HIDInputParser.parse(report(code: code, state: 0))
+            expect(released?.controlID == expectedControl && released?.isDown == false, "\(expectedControl) release is captured without dispatching a second press")
+        }
 
         expect(HIDInputParser.parse(Array(repeating: 0, count: 11)) == nil, "reject non-ACK report")
         expect(HIDInputParser.parse([0x41, 0x43, 0x4B]) == nil, "reject short report")

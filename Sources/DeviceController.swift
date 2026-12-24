@@ -358,15 +358,33 @@ final class DeviceController: ObservableObject {
     }
 
     fileprivate func received(_ bytes: [UInt8]) {
-        guard let event = HIDInputParser.parse(bytes) else { return }
-        dispatch(event.controlID, isDown: event.isDown, label: event.label)
+        let rawPrefix = bytes.prefix(16).map { String(format: "%02X", $0) }.joined(separator: " ")
+        guard let event = HIDInputParser.parse(bytes) else {
+            appendEventHistory("HID raw len=\(bytes.count) [\(rawPrefix)] → ignored by parser")
+            return
+        }
+        let rawCode = bytes.count > 9 ? String(format: "0x%02X", bytes[9]) : "missing"
+        let rawState = bytes.count > 10 ? String(format: "0x%02X", bytes[10]) : "missing"
+        dispatch(
+            event.controlID,
+            isDown: event.isDown,
+            label: "HID raw[0..<16]=[\(rawPrefix)] code=\(rawCode) state=\(rawState) → \(event.label) (\(event.controlID))"
+        )
+    }
+
+    func recordActionTrace(_ message: String) {
+        appendEventHistory("ACTION · \(message)")
     }
 
     private func dispatch(_ id: String, isDown: Bool, label: String) {
         recentEvent = label
-        eventHistory.insert(label, at: 0)
-        if eventHistory.count > 6 { eventHistory.removeLast(eventHistory.count - 6) }
+        appendEventHistory(label)
         onControlEvent?(id, isDown)
+    }
+
+    private func appendEventHistory(_ entry: String) {
+        eventHistory.insert(entry, at: 0)
+        if eventHistory.count > 100 { eventHistory.removeLast(eventHistory.count - 100) }
     }
 
     private func openManagerIfNeeded() {

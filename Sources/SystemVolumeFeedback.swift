@@ -58,9 +58,34 @@ struct SystemVolumeFeedbackSession: Equatable {
     }
 }
 
-/// Reads the output device's current Core Audio volume and mute controls. It
-/// never writes volume, so macOS remains responsible for key increments and HUD.
-enum SystemVolumeFeedbackReader {
+enum SystemVolumeControlError: LocalizedError {
+    case noOutputDevice
+    case volumeUnavailable
+    case muteUnavailable
+    case propertyReadFailed
+    case propertyWriteFailed(OSStatus)
+
+    var errorDescription: String? {
+        switch self {
+        case .noOutputDevice:
+            return "macOS has no default output device."
+        case .volumeUnavailable:
+            return "The current output does not expose writable Core Audio volume."
+        case .muteUnavailable:
+            return "The current output does not expose a writable Core Audio mute control."
+        case .propertyReadFailed:
+            return "macOS could not read the current output control."
+        case .propertyWriteFailed(let status):
+            return "macOS rejected the output change (Core Audio status \(status))."
+        }
+    }
+}
+
+/// Reads and adjusts the actual default output. One rotary detent changes two
+/// percent of the full scalar range; each detent is applied in input order.
+enum SystemVolumeController {
+    static let rotaryStep: Float32 = 0.02
+
     static func read() -> SystemVolumeFeedbackState {
         guard let device = defaultOutputDevice(),
               let scalar = readVolumeScalar(from: device) else {
@@ -75,6 +100,79 @@ enum SystemVolumeFeedbackReader {
     static func percent(from scalar: Float32) -> Int? {
         guard scalar.isFinite else { return nil }
         return min(100, max(0, Int((Double(scalar) * 100).rounded())))
+    }
+
+    static func adjustedScalar(_ scalar: Float32, byDetents detents: Int) -> Float32 {
+        min(1, max(0, scalar + Float32(detents) * rotaryStep))
+    }
+
+    @discardableResult
+    static func adjustVolume(byDetents detents: Int) throws -> SystemVolumeFeedbackState {
+        guard detents != 0 else { return read() }
+        guard let device = defaultOutputDevice() else { throw SystemVolumeControlError.noOutputDevice }
+        guard let addresses = writableAddresses(
+            for: device,
+            selector: kAudioDevicePropertyVolumeScalar
+        ) else { throw SystemVolumeControlError.volumeUnavailable }
+
+        var currentValues: [Float32] = []
+        currentValues.reserveCapacity(addresses.count)
+        for address in addresses {
+            guard let current = readFloatProperty(device: device, address: address), current.isFinite else {
+                throw SystemVolumeControlError.propertyReadFailed
+            }
+            currentValues.append(current)
+        }
+
+        for (index, originalAddress) in addresses.enumerated() {
+            var address = originalAddress
+            var next = adjustedScalar(currentValues[index], byDetents: detents)
+            let result = AudioObjectSetPropertyData(
+                device,
+                &address,
+                0,
+                nil,
+                UInt32(MemoryLayout<Float32>.size),
+                &next
+            )
+            guard result == noErr else { throw SystemVolumeControlError.propertyWriteFailed(result) }
+        }
+        return read()
+    }
+
+    @discardableResult
+    static func toggleMute() throws -> SystemVolumeFeedbackState {
+        guard let device = defaultOutputDevice() else { throw SystemVolumeControlError.noOutputDevice }
+        guard let addresses = writableAddresses(
+            for: device,
+            selector: kAudioDevicePropertyMute
+        ) else { throw SystemVolumeControlError.muteUnavailable }
+
+        var values: [UInt32] = []
+        values.reserveCapacity(addresses.count)
+        for address in addresses {
+            guard let value = readUInt32Property(device: device, address: address) else {
+                throw SystemVolumeControlError.propertyReadFailed
+            }
+            values.append(value)
+        }
+
+        let shouldMute = values.allSatisfy { $0 == 0 }
+        let next: UInt32 = shouldMute ? 1 : 0
+        for originalAddress in addresses {
+            var address = originalAddress
+            var value = next
+            let result = AudioObjectSetPropertyData(
+                device,
+                &address,
+                0,
+                nil,
+                UInt32(MemoryLayout<UInt32>.size),
+                &value
+            )
+            guard result == noErr else { throw SystemVolumeControlError.propertyWriteFailed(result) }
+        }
+        return read()
     }
 
     private static func defaultOutputDevice() -> AudioDeviceID? {
@@ -135,16 +233,53 @@ enum SystemVolumeFeedbackReader {
         return channels.contains(where: { $0 != 0 })
     }
 
-    private static func readFloatProperty(
-        device: AudioDeviceID,
+    private static func writableAddresses(
+        for device: AudioDeviceID,
+        selector: AudioObjectPropertySelector
+    ) -> [AudioObjectPropertyAddress]? {
+        var main = propertyAddress(selector: selector, element: kAudioObjectPropertyElementMain)
+        if AudioObjectHasProperty(device, &main), isSettable(device, address: &main) {
+            return [main]
+        }
+
+        let channels = [1, 2].map {
+            propertyAddress(selector: selector, element: AudioObjectPropertyElement($0))
+        }.filter { address in
+            var candidate = address
+            return AudioObjectHasProperty(device, &candidate)
+        }
+        guard !channels.isEmpty else { return nil }
+        for address in channels {
+            var candidate = address
+            guard isSettable(device, address: &candidate) else { return nil }
+        }
+        return channels
+    }
+
+    private static func propertyAddress(
         selector: AudioObjectPropertySelector,
         element: AudioObjectPropertyElement
-    ) -> Float32? {
-        var address = AudioObjectPropertyAddress(
+    ) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: kAudioObjectPropertyScopeOutput,
             mElement: element
         )
+    }
+
+    private static func isSettable(
+        _ device: AudioDeviceID,
+        address: inout AudioObjectPropertyAddress
+    ) -> Bool {
+        var settable = DarwinBoolean(false)
+        return AudioObjectIsPropertySettable(device, &address, &settable) == noErr && settable.boolValue
+    }
+
+    private static func readFloatProperty(
+        device: AudioDeviceID,
+        address: AudioObjectPropertyAddress
+    ) -> Float32? {
+        var address = address
         var value: Float32 = 0
         var dataSize = UInt32(MemoryLayout<Float32>.size)
         let status = AudioObjectGetPropertyData(device, &address, 0, nil, &dataSize, &value)
@@ -153,18 +288,29 @@ enum SystemVolumeFeedbackReader {
 
     private static func readUInt32Property(
         device: AudioDeviceID,
-        selector: AudioObjectPropertySelector,
-        element: AudioObjectPropertyElement
+        address: AudioObjectPropertyAddress
     ) -> UInt32? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeOutput,
-            mElement: element
-        )
+        var address = address
         var value: UInt32 = 0
         var dataSize = UInt32(MemoryLayout<UInt32>.size)
         let status = AudioObjectGetPropertyData(device, &address, 0, nil, &dataSize, &value)
         return status == noErr ? value : nil
+    }
+
+    private static func readFloatProperty(
+        device: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement
+    ) -> Float32? {
+        readFloatProperty(device: device, address: propertyAddress(selector: selector, element: element))
+    }
+
+    private static func readUInt32Property(
+        device: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement
+    ) -> UInt32? {
+        readUInt32Property(device: device, address: propertyAddress(selector: selector, element: element))
     }
 }
 

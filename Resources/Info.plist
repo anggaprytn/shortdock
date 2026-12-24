@@ -24,6 +24,8 @@
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>ShortDock sends Spotify playback controls when you use a rotary action assigned to Spotify.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

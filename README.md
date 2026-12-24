@@ -56,13 +56,15 @@ zsh ./build-app.sh "$HOME/Applications/ShortDock.app"
 open "$HOME/Applications/ShortDock.app"
 ```
 
-ShortDock stays active in the menu bar when its window closes. Keyboard shortcut actions may require enabling ShortDock in **System Settings → Privacy & Security → Accessibility**. Shell actions run in `/bin/zsh` as your macOS user, with a configurable timeout and cancellation.
+`~/Applications/ShortDock.app` is the canonical daily application. Running `build-app.sh` without a path writes a temporary build to `build/artifacts/ShortDock.app`; development and verification copies belong under `build/`, not in the installed app location.
+
+ShortDock stays active in the menu bar when its window closes. Keyboard shortcut actions require keyboard event-posting access through **System Settings → Privacy & Security → Accessibility**. Spotify playback actions use Spotify's AppleScript commands and may request Automation access to Spotify. System volume and mute use Core Audio directly. Shell actions run in `/bin/zsh` as your macOS user, with a configurable timeout and cancellation.
 
 ## Development
 
 ```sh
 zsh ./Tools/verify-stage2.sh
-zsh ./build-app.sh build/ShortDock.app
+zsh ./build-app.sh build/artifacts/ShortDock.app
 ```
 
 Protocol research and provenance are documented in [PROTOCOL.md](PROTOCOL.md) and [PROVENANCE.md](PROVENANCE.md). ShortDock is licensed under the [MIT License](LICENSE).

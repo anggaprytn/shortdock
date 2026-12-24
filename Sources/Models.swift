@@ -18,7 +18,7 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
         case .shortcut: return "Keyboard shortcut"
         case .launchApp: return "Open an app"
         case .shellCommand: return "Run a shell command"
-        case .systemMediaKey: return "System media key"
+        case .systemMediaKey: return "Preset action"
         case .previousPage: return "Previous page"
         case .nextPage: return "Next page"
         case .pageNavigation: return "Activate its page"
@@ -36,6 +36,13 @@ enum SystemMediaKeyAction: String, Codable, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var isVolumeAction: Bool {
+        switch self {
+        case .volumeDown, .toggleMute, .volumeUp: return true
+        case .previousTrack, .playPause, .nextTrack: return false
+        }
+    }
+
     var title: String {
         switch self {
         case .previousTrack: return "Previous track"
@@ -47,16 +54,6 @@ enum SystemMediaKeyAction: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    var mediaKeyCode: Int {
-        switch self {
-        case .volumeUp: return 0
-        case .volumeDown: return 1
-        case .toggleMute: return 7
-        case .playPause: return 16
-        case .nextTrack: return 17
-        case .previousTrack: return 18
-        }
-    }
 }
 
 enum RotaryPreset: String, Codable, CaseIterable, Identifiable {

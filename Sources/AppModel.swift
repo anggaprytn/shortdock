@@ -8,6 +8,7 @@ final class AppModel: ObservableObject {
     @Published var profileNames: [String]
     @Published var selectedControlID = "key1"
     @Published var activity = "Profiles are saved locally as you edit."
+    @Published private(set) var inputPermissionStatus = InputPermissionStatus.current()
     @Published var shellCommandRunning = false
     @Published private(set) var agentRadarConnected = false
     @Published private(set) var agentRadarSessionCount = 0
@@ -46,6 +47,7 @@ final class AppModel: ObservableObject {
     private var radarBenchmarkTask: Task<Void, Never>?
     private var radarBenchmarkSlot: LCDArtworkSlot?
     private var radarBenchmarkShouldRestoreArtwork = true
+    private var appActivationObserver: NSObjectProtocol?
 
     init(previewProfile: PadProfile? = nil) {
         if let previewProfile {
@@ -69,11 +71,19 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         }
 
-        runner.onStatus = { [weak self] text in self?.activity = text }
+        runner.onStatus = { [weak self] text in
+            self?.activity = text
+            self?.device.recordActionTrace(text)
+        }
         runner.onShellRunningChanged = { [weak self] running in self?.shellCommandRunning = running }
         device.onControlEvent = { [weak self] id, isDown in
-            guard isDown, let self else { return }
+            guard let self else { return }
             let control = self.profile.control(id)
+            guard isDown else {
+                self.device.recordActionTrace("\(id) released · action runs on press only")
+                return
+            }
+            self.device.recordActionTrace("Resolved \(id) → \(Self.actionDescription(control))")
             let radarSlot = self.radarSlot(for: id)
             let visibleRadarFrame = radarSlot == nil ? nil : self.currentRadarFrame
             if let pageID = self.profile.pageID(for: id, action: control.action) {
@@ -126,6 +136,15 @@ final class AppModel: ObservableObject {
             self.liveTileMonitors.removeAll()
             self.cancelRadarAnimationBenchmark(restoreArtwork: false)
         }
+        appActivationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshInputPermissionStatus()
+            }
+        }
         herdrProvider.onUpdate = { [weak self] update in
             // Herdr delivers a sequence-ordered stream on one serial queue. Keep
             // that order when handing state changes to the main actor as well.
@@ -142,6 +161,24 @@ final class AppModel: ObservableObject {
         }
         refreshLiveTilePreviews()
         configureLiveTileMonitoring()
+    }
+
+    deinit {
+        if let appActivationObserver {
+            NotificationCenter.default.removeObserver(appActivationObserver)
+        }
+    }
+
+    func refreshInputPermissionStatus() {
+        let refreshed = InputPermissionStatus.current()
+        guard refreshed != inputPermissionStatus else { return }
+        inputPermissionStatus = refreshed
+        activity = "macOS input permissions updated · \(refreshed.summary)"
+    }
+
+    var hasConfiguredKeyboardShortcuts: Bool {
+        profile.controls.values.contains { $0.action == .shortcut }
+            || profile.pages.contains { page in page.controls.values.contains { $0.action == .shortcut } }
     }
 
 #if SHORTDOCK_UI_REVIEW
@@ -690,6 +727,7 @@ final class AppModel: ObservableObject {
 
     func openAccessibilitySettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+        activity = "Opened Privacy & Security → Accessibility · permission status refreshes when ShortDock becomes active"
         NSWorkspace.shared.open(url)
     }
 
@@ -811,7 +849,7 @@ final class AppModel: ObservableObject {
                 generation: systemVolumeFeedbackGeneration,
                 interactionUptime: now
             )
-            systemVolumeFeedbackState = SystemVolumeFeedbackReader.read()
+            systemVolumeFeedbackState = SystemVolumeController.read()
             uploadSystemVolumeFeedbackArtwork(for: slot)
         }
 
@@ -840,7 +878,7 @@ final class AppModel: ObservableObject {
                     return
                 }
 
-                let state = SystemVolumeFeedbackReader.read()
+                let state = SystemVolumeController.read()
                 if state != self.systemVolumeFeedbackState {
                     self.systemVolumeFeedbackState = state
                     self.uploadSystemVolumeFeedbackArtwork(for: current.slot)
@@ -952,14 +990,9 @@ final class AppModel: ObservableObject {
     }
 
     private static func isSystemVolumeFeedbackAction(id: String, control: ControlProfile) -> Bool {
-        guard ["knob2CCW", "knob2Press", "knob2CW"].contains(id),
-              control.action == .systemMediaKey else { return false }
-        switch control.systemMediaKey {
-        case .volumeDown, .toggleMute, .volumeUp:
-            return true
-        case .previousTrack, .playPause, .nextTrack:
-            return false
-        }
+        PadProfile.knobNumber(forControlID: id) != nil
+            && control.action == .systemMediaKey
+            && control.systemMediaKey.isVolumeAction
     }
 
     private func configureLiveTileMonitoring() {
@@ -1104,6 +1137,28 @@ final class AppModel: ObservableObject {
             profileNames = profiles.names()
         } catch {
             activity = "Could not save profile: \(error.localizedDescription)"
+        }
+    }
+
+    private static func actionDescription(_ control: ControlProfile) -> String {
+        switch control.action {
+        case .none: return "No action"
+        case .shortcut: return "Shortcut \(control.shortcut)"
+        case .systemMediaKey:
+            switch control.systemMediaKey {
+            case .previousTrack, .playPause, .nextTrack:
+                return "Spotify · \(control.systemMediaKey.title)"
+            case .volumeDown, .toggleMute, .volumeUp:
+                return "Core Audio · \(control.systemMediaKey.title)"
+            }
+        case .launchApp:
+            return control.appPath.isEmpty
+                ? "Launch app · no app selected"
+                : "Launch app · \(URL(fileURLWithPath: control.appPath).lastPathComponent)"
+        case .shellCommand: return control.shellCommand.isEmpty ? "Shell command · empty" : "Shell command"
+        case .previousPage: return "Previous page"
+        case .nextPage: return "Next page"
+        case .pageNavigation: return "Page navigation"
         }
     }
 }

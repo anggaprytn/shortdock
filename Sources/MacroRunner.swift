@@ -36,59 +36,13 @@ enum ShortcutParser {
 }
 
 @MainActor
-private final class NativeMediaKeyDispatchQueue {
-    var onStatus: ((String) -> Void)?
-
-    private var accumulator = SystemMediaKeyBurstAccumulator()
-    private var completions: [[(Bool) -> Void]] = []
-    private var flushScheduled = false
-
-    func enqueue(_ action: SystemMediaKeyAction, onDispatch: @escaping (Bool) -> Void) {
-        let burstIndex = accumulator.append(action)
-        if completions.count <= burstIndex { completions.append([]) }
-        completions[burstIndex].append(onDispatch)
-
-        guard !flushScheduled else { return }
-        flushScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            self?.flush()
-        }
-    }
-
-    private func flush() {
-        flushScheduled = false
-        let bursts = accumulator.drain()
-        let callbacks = completions
-        completions.removeAll(keepingCapacity: true)
-
-        for (index, burst) in bursts.enumerated() {
-            let result = NativeMediaKeyPoster.post(burst.action, repeating: burst.count)
-            switch result {
-            case .posted:
-                callbacks[index].forEach { $0(true) }
-            case .permissionRequired:
-                onStatus?("Allow ShortDock under Privacy & Security → Accessibility to send media keys")
-                callbacks[index].forEach { $0(false) }
-            case .eventCreationFailed:
-                onStatus?("macOS could not create the system media key event")
-                callbacks[index].forEach { $0(false) }
-            }
-        }
-    }
-}
-
-@MainActor
 final class MacroRunner {
     var onStatus: ((String) -> Void)?
     var onShellRunningChanged: ((Bool) -> Void)?
 
     private let shellCommands = ShellCommandRunner()
-    private let nativeMediaKeys = NativeMediaKeyDispatchQueue()
+    private let spotifyPlaybackQueue = DispatchQueue(label: "local.shortdock.spotify-playback", qos: .userInitiated)
     private var activeShellCommandID: UUID?
-
-    init() {
-        nativeMediaKeys.onStatus = { [weak self] message in self?.onStatus?(message) }
-    }
 
     deinit {
         shellCommands.cancelCurrent()
@@ -113,8 +67,8 @@ final class MacroRunner {
                 onDispatch(false)
                 return
             }
-            guard CGPreflightPostEventAccess() else {
-                onStatus?("macOS Accessibility permission is needed for keyboard shortcuts")
+            guard InputPermissionStatus.current().canPostEvents else {
+                onStatus?(InputPermissionStatus.current().eventPostingFailureMessage)
                 onDispatch(false)
                 return
             }
@@ -128,10 +82,10 @@ final class MacroRunner {
             up.flags = shortcut.flags
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
-            onStatus?("Sent \(control.shortcut)")
+            onStatus?("Posted shortcut \(control.shortcut) · macOS does not confirm the target app handled it")
             onDispatch(true)
         case .systemMediaKey:
-            nativeMediaKeys.enqueue(control.systemMediaKey, onDispatch: onDispatch)
+            runSystemAction(control.systemMediaKey, onDispatch: onDispatch)
         case .launchApp:
             guard !control.appPath.isEmpty else {
                 onStatus?("Choose an application first")
@@ -177,5 +131,100 @@ final class MacroRunner {
             onStatus?("Running command · stops after \(Int(timeout)) seconds")
             onDispatch(true)
         }
+    }
+
+    private func runSystemAction(_ action: SystemMediaKeyAction, onDispatch: @escaping (Bool) -> Void) {
+        switch action {
+        case .volumeUp:
+            runVolumeAction(action, onDispatch: onDispatch) {
+                try SystemVolumeController.adjustVolume(byDetents: 1)
+            }
+        case .volumeDown:
+            runVolumeAction(action, onDispatch: onDispatch) {
+                try SystemVolumeController.adjustVolume(byDetents: -1)
+            }
+        case .toggleMute:
+            runVolumeAction(action, onDispatch: onDispatch) {
+                try SystemVolumeController.toggleMute()
+            }
+        case .previousTrack, .playPause, .nextTrack:
+            runSpotifyPlayback(action, onDispatch: onDispatch)
+        }
+    }
+
+    private func runVolumeAction(
+        _ action: SystemMediaKeyAction,
+        onDispatch: @escaping (Bool) -> Void,
+        operation: () throws -> SystemVolumeFeedbackState
+    ) {
+        do {
+            let state = try operation()
+            switch action {
+            case .toggleMute:
+                if let isMuted = state.isMuted {
+                    onStatus?(isMuted ? "Output muted" : "Output unmuted")
+                } else {
+                    onStatus?("Mute changed · the output did not report its new mute state")
+                }
+            case .volumeUp, .volumeDown:
+                if let volume = state.volumePercent {
+                    onStatus?("Output volume \(volume)%")
+                } else {
+                    onStatus?("Output volume changed · the output did not report its new level")
+                }
+            case .previousTrack, .playPause, .nextTrack:
+                break
+            }
+            onDispatch(true)
+        } catch {
+            onStatus?("System volume action unavailable · \(error.localizedDescription)")
+            // Keep the short LCD feedback path so unsupported devices show their
+            // actual readable level, or “Unavailable” when they expose none.
+            onDispatch(true)
+        }
+    }
+
+    private func runSpotifyPlayback(_ action: SystemMediaKeyAction, onDispatch: @escaping (Bool) -> Void) {
+        guard let script = Self.spotifyScriptSource(for: action) else {
+            onDispatch(false)
+            return
+        }
+
+        spotifyPlaybackQueue.async { [weak self] in
+            let message: String
+            let succeeded: Bool
+            if let appleScript = NSAppleScript(source: script) {
+                var errorInfo: NSDictionary?
+                _ = appleScript.executeAndReturnError(&errorInfo)
+                succeeded = errorInfo == nil
+                if succeeded {
+                    message = "Spotify · \(action.title)"
+                } else if let detail = errorInfo?.description,
+                          detail.localizedCaseInsensitiveContains("not authorized") || detail.contains("-1743") {
+                    message = "Allow ShortDock to control Spotify in System Settings → Privacy & Security → Automation."
+                } else {
+                    message = "Spotify action failed · \(errorInfo?.description ?? "AppleScript returned no result")"
+                }
+            } else {
+                succeeded = false
+                message = "Could not compile the Spotify playback command."
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                self?.onStatus?(message)
+                onDispatch(succeeded)
+            }
+        }
+    }
+
+    static func spotifyScriptSource(for action: SystemMediaKeyAction) -> String? {
+        let command: String
+        switch action {
+        case .previousTrack: command = "previous track"
+        case .playPause: command = "playpause"
+        case .nextTrack: command = "next track"
+        case .volumeDown, .toggleMute, .volumeUp: return nil
+        }
+        return "tell application \"Spotify\" to \(command)"
     }
 }

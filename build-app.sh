@@ -2,7 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_PATH="${1:-$ROOT_DIR/dist/ShortDock.app}"
+APP_PATH="${1:-$ROOT_DIR/build/artifacts/ShortDock.app}"
+if [[ "$APP_PATH" != /* ]]; then
+  APP_PATH="$ROOT_DIR/$APP_PATH"
+fi
 CONTENTS="$APP_PATH/Contents"
 
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
@@ -22,6 +25,27 @@ swiftc \
   "$ROOT_DIR"/Sources/*.swift \
   -o "$CONTENTS/MacOS/ShortDock"
 
-codesign --force --sign - "$APP_PATH"
+SIGNING_IDENTITY="${SHORTDOCK_SIGNING_IDENTITY:-Apple Development: anggaprytna@gmail.com (MQSCA999G8)}"
+if [[ "$SIGNING_IDENTITY" == "-" ]]; then
+  case "$APP_PATH" in
+    "$ROOT_DIR"/build/*) ;;
+    *)
+      printf 'Ad-hoc signing is limited to temporary bundles under %s/build.\n' "$ROOT_DIR" >&2
+      exit 1
+      ;;
+  esac
+else
+  if ! security find-identity -v -p codesigning 2>/dev/null | awk -v identity="$SIGNING_IDENTITY" 'index($0, identity) > 0 { found = 1 } END { exit !found }'; then
+    printf 'The configured signing identity is unavailable: %s. Install it or set SHORTDOCK_SIGNING_IDENTITY to the intended stable Apple Development identity.\n' "$SIGNING_IDENTITY" >&2
+    exit 1
+  fi
+fi
+
+codesign --force --sign "$SIGNING_IDENTITY" "$APP_PATH"
+if [[ "$SIGNING_IDENTITY" == "-" ]]; then
+  printf 'Signed ad-hoc for a temporary build artifact.\n'
+else
+  printf 'Signed with the configured stable Apple Development identity.\n'
+fi
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 printf 'Built %s\n' "$APP_PATH"

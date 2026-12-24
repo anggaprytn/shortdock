@@ -17,4 +17,6 @@ jobs:
       - name: Run reliability checks
         run: zsh ./Tools/verify-stage2.sh
       - name: Build ShortDock
+        env:
+          SHORTDOCK_SIGNING_IDENTITY: "-"
         run: zsh ./build-app.sh build/ci/ShortDock.app
