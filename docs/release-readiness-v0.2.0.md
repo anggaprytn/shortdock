@@ -4,7 +4,7 @@ Audit date: 2026-12-25. The feature freeze is in effect. Sentinel remains deferr
 
 ## Recommendation
 
-**GO for v0.2.0 publication.** Stage 2 checks pass, and the signed local candidate is version 0.2.0, build 3. The previous working bundle was preserved. The owner reports manually testing the current application and confirming that existing functionality works. The detailed physical acceptance matrix was not recorded here, and no seven-day endurance test has been performed. ShortDock was not launched or restarted during release preparation.
+**Release hold while GitHub Actions verifies the SDK portability fix below.** Local Stage 2 passes, the signed candidate is version 0.2.0/build 3, and the previous working bundle was preserved. The owner reports manually testing the current application and confirming that existing functionality works. The detailed physical acceptance matrix was not recorded here, and no seven-day endurance test has been performed. ShortDock was not launched or restarted during release preparation.
 
 ## Confirmed defects and severity
 
@@ -15,8 +15,9 @@ Audit date: 2026-12-25. The feature freeze is in effect. Sentinel remains deferr
 | Medium | A terminal detail lookup returning 404 changed a tracked deployment to unknown and stopped further confirmation attempts. | Fixed. A 404 remains unknown and pending; later active polls retry the detail lookup. |
 | Medium | HTTP 429 responses did not honor `Retry-After`. | Fixed. Retry delay is parsed and shared across the three schedules; absent or invalid headers use a 60-second fallback. |
 | Medium | Portable backup and pre-import recovery snapshots omitted Coolify deployment and failure acknowledgment state. | Fixed in the previous audit. Non-secret state is exported and restored; Keychain credentials remain excluded. |
+| Medium | The macOS 15 Intel CI SDK did not expose `swapped_count` on its imported VM statistics struct, so the Stage 2 target failed to compile. | Fixed by deriving the same revision-one Mach statistics word count from the preceding stable field. Local Stage 2, x86_64 SDK typecheck, and signed build pass; GitHub Actions must confirm the Intel SDK build before publication. |
 
-No other code defect was confirmed by the requested Stage 2 checks. Provider API and physical acceptance risks remain below.
+Provider API and physical acceptance risks remain below.
 
 ## Coolify polling measurements
 
@@ -37,8 +38,8 @@ The one-application mock returned 28,422 bytes across one discovery, one active,
 
 | Validation | Measured result | Scope |
 | --- | ---: | --- |
-| Active detection | 10.8 ms | Fixture transport with accelerated schedules and an 8 ms request delay. |
-| Historical terminal detection | 22.1 ms | Fixture transport with accelerated schedules; after fixture discovery. |
+| Active detection | 10.8–13.8 ms | Three fixture runs with accelerated schedules and an 8 ms request delay. |
+| Historical terminal detection | 21.5–22.1 ms | Three fixture runs with accelerated schedules; after fixture discovery. |
 | Peak concurrent GETs | 2 observed; code bound 3 | Independent schedules; one request per schedule. |
 | History request burst | 1 concurrent | Serialized pagination fixture. |
 | Pagination beyond the first page | 2 GETs found a terminal failure at offset 25 | 30-row fixture with an explicit `skip=25` response. |
@@ -47,7 +48,7 @@ The one-application mock returned 28,422 bytes across one discovery, one active,
 | 429 handling | `Retry-After: 17` parsed as 17 seconds | Fixture response. |
 | Disconnect/reconnect/outage | Passed | Local fixture; polling stops, resumes immediately, and recovers after 503. |
 | Unchanged LCD output | 1 frame across 10 polls | Render fingerprint deduplication fixture. |
-| Coolify persistence | 7.28 ms wall / 3.99 ms CPU per save | Atomic save of a 341-deployment fixture. |
+| Coolify persistence | 3.22–7.28 ms wall / 3.01–3.99 ms CPU per save | Three atomic saves of a 341-deployment fixture. |
 
 These request counts and timings come from fixtures and schedule arithmetic, not production Coolify traffic. Active deployments are detected on the configured cadence. A deployment that starts and finishes between active polls can be discovered later by historical reconciliation: typically within one five-minute history interval for an existing app, and within up to five minutes of application discovery plus scan time for a newly added app. The page budget and API ordering limits below are detection gaps, not proof of complete history.
 
@@ -71,35 +72,35 @@ The active page shares one provider instance per source key. Coolify is shared b
 | --- | --- | --- |
 | Agent Radar | Local event stream | Unix socket subscription; remains active while disconnected if configured. |
 | Tokens Today | 60 seconds | Up to 1,440 Tokscale subprocesses/day while active. |
-| Network | 1-second throughput, 15-second latency | Up to 86,400 local samples and 5,760 TCP probes/day. Stage 2 measured 0.156 ms wall/sample and 15.611 ms process CPU across 100 samples. |
+| Network | 1-second throughput, 15-second latency | Up to 86,400 local samples and 5,760 TCP probes/day. Three Stage 2 runs measured 0.156–0.176 ms wall/sample and 15.611–17.487 ms process CPU per 100 samples. |
 | System Stats | 2 seconds; disk every 60 seconds | Up to 43,200 native samples/day; Stage 2 measured 0.004 ms per native sample. |
 | Spotify Now Playing | 2.5 seconds while active | AppleScript metadata reads; album art is requested only on an uncached cover URL. |
 | Coolify Deployments | Configured active interval; discovery/history every five minutes | Counts above; bounded history pagination and up to four rotating on-demand detail lookups per active poll. |
 | Custom Live Tiles | 10–3,600 seconds; default 60 | One subprocess per refresh, global limit of two local commands. User-authored commands may perform their own network work. |
 
-Spotify source artwork is held in a 16-entry/8 MiB in-memory LRU; rendered frames are capped at 24 entries/384 KiB; failed-artwork retry records are capped at 32. These are implementation bounds. The test harness did not inspect private live-process cache occupancy. Stage 2 measured Live Tile rendering at 0.14 ms per 64 × 64 frame and custom-command fixture refresh at 27.74 ms; unchanged Coolify render fixtures produced one LCD fingerprint across ten polls.
+Spotify source artwork is held in a 16-entry/8 MiB in-memory LRU; rendered frames are capped at 24 entries/384 KiB; failed-artwork retry records are capped at 32. These are implementation bounds. The test harness did not inspect private live-process cache occupancy. Custom Live Tile command fixtures took 27.74–33.03 ms per refresh across runs; unchanged Coolify render fixtures produced one LCD fingerprint across ten polls.
 
 The previous read-only process sample on a static-art page showed about 0.59 seconds cumulative CPU over 10 seconds and 29.6–63.2 MiB RSS. That sample did not attribute work to providers and did not cover all providers active together. No live subprocess or production network tracing was performed for this change.
 
 ## Configuration durability and artwork
 
-A fresh pre-build backup was made in isolated local storage. The complete ShortDock Application Support tree and preference file were hash-verified (563 support files; 601,207,756 copied bytes including preferences). No restore or cleanup was performed. Keychain contents are not part of the backup.
+A fresh pre-build backup was made in isolated local storage. The complete ShortDock Application Support tree and preference file were hash-verified (563 support entries; 601,254,607 copied bytes including preferences). The previous canonical bundle was also preserved and signature-verified before the new v0.2.0/build 3 bundle was prepared. No restore or cleanup was performed. Keychain contents are not part of the backup.
 
-The existing ShortDock process continued to update `AgentRadar.json` and `CoolifyDeployments.json` after that snapshot. Profile, artwork, preferences, and connection configuration files still matched the snapshot on a read-only comparison. The backup remains the verified pre-build snapshot; no active files were restored or overwritten.
+No active configuration or artwork was restored or overwritten. Provider state can continue changing while the application is running; the backup is a hash-verified point-in-time copy. Keychain credentials were excluded.
 
 The active profile has 48 artwork files: 18 referenced files (10.7 MB), 30 unreferenced files (43.9 MB), and zero missing references. Ten automatic profile snapshots occupy about 546 MB and include copies of profile artwork. Existing artwork was left untouched. Portable backup/restore fixtures cover all profiles and pages, key and rotary mappings, artwork and Live Tile settings, non-secret connections, preferences, Coolify failure acknowledgment state, corruption refusal, and credential exclusion.
 
 ## Automated validation
 
-`Tools/verify-stage2.sh` passed after the final source changes. It covered schedule separation, request estimates, pagination and request budget, terminal state confirmation, baseline suppression, duplicate failure prevention, failure acknowledgment persistence, 429 retry delay, outage/reconnect, disconnected pause, unchanged LCD fingerprints, rapid input/page behavior, concurrent providers, overlays, network recovery, and canonical preview orientation. The signed candidate passed deep strict code-signature verification, and `plutil -lint Resources/Info.plist` passed.
+`Tools/verify-stage2.sh` passed after the final source changes. It covered schedule separation, request estimates, pagination and request budget, terminal state confirmation, baseline suppression, duplicate failure prevention, failure acknowledgment persistence, 429 retry delay, outage/reconnect, disconnected pause, unchanged LCD fingerprints, rapid input/page behavior, concurrent providers, overlays, network recovery, and canonical preview orientation. The new Mach statistics count also passed an x86_64 SDK typecheck. The canonical bundle passed deep strict code-signature verification, and `plutil -lint Resources/Info.plist` passed.
 
-The release build script also produced a fresh ad-hoc development bundle; deep strict signature verification and `plutil -lint` passed. It was not launched. A gitleaks scan of the 2.43 MB tracked release tree found no leaks, and a source/document scan found no absolute user paths or local account identifiers. README links resolve, and the three protocol-reference URLs returned HTTP 200. The replacement hero is 2,298 × 1,728 pixels at 462,941 bytes, down from 1,282,606 bytes at the same dimensions; visual review found no noticeable degradation or visible credentials, endpoints, or personal paths.
+The release build script also produced an ad-hoc development bundle; deep strict signature verification and `plutil -lint` passed. The new bundles were not launched, and ShortDock was not restarted. A gitleaks scan of the 2.43 MB tracked release tree found no leaks, and a source/document scan found no absolute user paths or local account identifiers. README links resolve, and the three protocol-reference URLs returned HTTP 200. The replacement hero is 2,298 × 1,728 pixels at 462,941 bytes, down from 1,282,606 bytes at the same dimensions; visual review found no noticeable degradation or visible credentials, endpoints, or personal paths.
 
 Fixture validation does not exercise the production Coolify API, physical USB timing, N3 rendering, or sustained daily use.
 
 ### Manual physical acceptance
 
-The owner reports that the current application was manually tested and existing functionality worked. This report does not claim a specific unrecorded test matrix. Lower-button and rotary protocol codes remain unverified on this unit, LCD output has no device acknowledgement, and seven-day endurance testing has not occurred.
+The owner reports that the current application was manually tested and existing functionality worked. That manual test preceded the final SDK portability fix; no physical retest of the rebuilt bundle is claimed. This report does not claim a specific unrecorded test matrix. Lower-button and rotary protocol codes remain unverified on this unit, LCD output has no device acknowledgement, and seven-day endurance testing has not occurred.
 
 ## v0.2.0 changelog
 

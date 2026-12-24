@@ -150,8 +150,12 @@ final class SystemStatsSampler: @unchecked Sendable {
 
     private static func readRAMUtilizationPercent() throws -> Int {
         var statistics = vm_statistics64()
+        // Match HOST_VM_INFO64_REV1_COUNT without referencing SDK-specific later fields.
         var count = mach_msg_type_number_t(
-            MemoryLayout<vm_statistics64_data_t>.offset(of: \.swapped_count)! / MemoryLayout<integer_t>.size
+            (
+                MemoryLayout<vm_statistics64_data_t>.offset(of: \.total_uncompressed_pages_in_compressor)!
+                    + MemoryLayout<UInt64>.size
+            ) / MemoryLayout<integer_t>.size
         )
         let result = withUnsafeMutablePointer(to: &statistics) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
