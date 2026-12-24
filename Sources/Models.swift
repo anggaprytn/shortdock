@@ -28,6 +28,7 @@ enum DisplayKind: String, Codable, CaseIterable, Identifiable {
     case staticArtwork
     case agentRadar
     case tokensToday
+    case systemStats
     case customLiveTile
 
     var id: String { rawValue }
@@ -37,8 +38,95 @@ enum DisplayKind: String, Codable, CaseIterable, Identifiable {
         case .staticArtwork: return "Static artwork"
         case .agentRadar: return "Agent Radar"
         case .tokensToday: return "Tokens Today"
+        case .systemStats: return "System Stats"
         case .customLiveTile: return "Custom Live Tile"
         }
+    }
+}
+
+enum SystemStatsMetric: String, Codable, CaseIterable, Identifiable, Hashable {
+    case cpu
+    case ram
+    case ssd
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cpu: return "CPU"
+        case .ram: return "RAM"
+        case .ssd: return "SSD"
+        }
+    }
+}
+
+enum SystemStatsSemanticColor: String, Codable, CaseIterable, Identifiable, Hashable {
+    case amber
+    case orange
+    case yellow
+    case red
+    case magenta
+    case blue
+    case green
+
+    var id: String { rawValue }
+
+    var title: String { rawValue.capitalized }
+}
+
+struct SystemStatsConfiguration: Codable, Equatable, Hashable {
+    static let defaultWarningThresholdPercent = 80
+    static let defaultCriticalThresholdPercent = 90
+
+    var metrics: Set<SystemStatsMetric>
+    var semanticColorsEnabled: Bool
+    var warningThresholdPercent: Int
+    var criticalThresholdPercent: Int
+    var warningColor: SystemStatsSemanticColor
+    var criticalColor: SystemStatsSemanticColor
+
+    static var defaults: SystemStatsConfiguration { SystemStatsConfiguration() }
+
+    init(
+        metrics: Set<SystemStatsMetric> = Set(SystemStatsMetric.allCases),
+        semanticColorsEnabled: Bool = false,
+        warningThresholdPercent: Int = Self.defaultWarningThresholdPercent,
+        criticalThresholdPercent: Int = Self.defaultCriticalThresholdPercent,
+        warningColor: SystemStatsSemanticColor = .amber,
+        criticalColor: SystemStatsSemanticColor = .red
+    ) {
+        self.metrics = metrics.isEmpty ? [.cpu] : metrics
+        self.semanticColorsEnabled = semanticColorsEnabled
+        self.warningThresholdPercent = min(99, max(1, warningThresholdPercent))
+        self.criticalThresholdPercent = min(100, max(self.warningThresholdPercent + 1, criticalThresholdPercent))
+        self.warningColor = warningColor
+        self.criticalColor = criticalColor
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case metrics, semanticColorsEnabled, warningThresholdPercent, criticalThresholdPercent
+        case warningColor, criticalColor
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            metrics: (try? values.decode(Set<SystemStatsMetric>.self, forKey: .metrics)) ?? Set(SystemStatsMetric.allCases),
+            semanticColorsEnabled: (try? values.decode(Bool.self, forKey: .semanticColorsEnabled)) ?? false,
+            warningThresholdPercent: (try? values.decode(Int.self, forKey: .warningThresholdPercent)) ?? Self.defaultWarningThresholdPercent,
+            criticalThresholdPercent: (try? values.decode(Int.self, forKey: .criticalThresholdPercent)) ?? Self.defaultCriticalThresholdPercent,
+            warningColor: (try? values.decode(SystemStatsSemanticColor.self, forKey: .warningColor)) ?? .amber,
+            criticalColor: (try? values.decode(SystemStatsSemanticColor.self, forKey: .criticalColor)) ?? .red
+        )
+    }
+
+    mutating func setWarningThreshold(_ value: Int) {
+        warningThresholdPercent = min(99, max(1, value))
+        criticalThresholdPercent = max(criticalThresholdPercent, warningThresholdPercent + 1)
+    }
+
+    mutating func setCriticalThreshold(_ value: Int) {
+        criticalThresholdPercent = min(100, max(warningThresholdPercent + 1, value))
     }
 }
 
@@ -83,11 +171,12 @@ struct ControlProfile: Codable, Equatable, Identifiable {
     var shellTimeoutSeconds: Int? = nil
     var iconFilename: String? = nil
     var display: DisplayKind = .staticArtwork
+    var systemStats = SystemStatsConfiguration.defaults
     var customLiveTile = CustomLiveTileConfiguration()
 
     private enum CodingKeys: String, CodingKey {
         case id, title, action, shortcut, appPath, shellCommand, shellTimeoutSeconds, iconFilename
-        case display, customLiveTile
+        case display, systemStats, customLiveTile
         // Read-only aliases used by profiles saved before display selection was unified.
         case agentRadarEnabled, liveTile
     }
@@ -102,6 +191,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         shellTimeoutSeconds: Int? = nil,
         iconFilename: String? = nil,
         display: DisplayKind = .staticArtwork,
+        systemStats: SystemStatsConfiguration = .defaults,
         customLiveTile: CustomLiveTileConfiguration = CustomLiveTileConfiguration()
     ) {
         self.id = id
@@ -113,6 +203,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         self.shellTimeoutSeconds = shellTimeoutSeconds
         self.iconFilename = iconFilename
         self.display = display
+        self.systemStats = systemStats
         self.customLiveTile = customLiveTile
     }
 
@@ -126,6 +217,8 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         shellCommand = try values.decodeIfPresent(String.self, forKey: .shellCommand) ?? ""
         shellTimeoutSeconds = try values.decodeIfPresent(Int.self, forKey: .shellTimeoutSeconds)
         iconFilename = try values.decodeIfPresent(String.self, forKey: .iconFilename)
+        systemStats = (try? values.decode(SystemStatsConfiguration.self, forKey: .systemStats))
+            ?? .defaults
         customLiveTile = (try? values.decode(CustomLiveTileConfiguration.self, forKey: .customLiveTile))
             ?? CustomLiveTileConfiguration()
 
@@ -158,6 +251,9 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         try values.encodeIfPresent(shellTimeoutSeconds, forKey: .shellTimeoutSeconds)
         try values.encodeIfPresent(iconFilename, forKey: .iconFilename)
         try values.encode(display, forKey: .display)
+        if systemStats != .defaults {
+            try values.encode(systemStats, forKey: .systemStats)
+        }
         if customLiveTile != CustomLiveTileConfiguration() {
             try values.encode(customLiveTile, forKey: .customLiveTile)
         }

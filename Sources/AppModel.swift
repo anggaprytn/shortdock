@@ -28,6 +28,7 @@ final class AppModel: ObservableObject {
     private let runner = MacroRunner()
     private let herdrProvider = HerdrCoreProvider()
     private let liveTileRenderer = UniversalLiveTileRenderer()
+    private let systemStatsRenderer = SystemStatsArtworkRenderer()
     private let selectedProfileDefaultsKey = "ShortDock.selectedProfileName"
     private var herdrMonitoringStarted = false
     private var currentRadarFrame = AgentRadarFrame.empty
@@ -172,6 +173,8 @@ final class AppModel: ObservableObject {
         switch control.display {
         case .tokensToday:
             return .tokensToday
+        case .systemStats:
+            return .systemStats
         case .customLiveTile:
             return .custom(control.customLiveTile)
         case .staticArtwork, .agentRadar:
@@ -181,6 +184,12 @@ final class AppModel: ObservableObject {
 
     func liveTilePreview(for control: ControlProfile) -> NSImage? {
         guard let key = liveTileSourceKey(for: control) else { return nil }
+        if control.display == .systemStats {
+            return makeSystemStatsPreview(
+                state: liveTileStates[key] ?? .unavailable,
+                configuration: control.systemStats
+            )
+        }
         return liveTilePreviews[key]
     }
 
@@ -202,7 +211,8 @@ final class AppModel: ObservableObject {
         persist()
         let displayChanged = previous.display != value.display
         let liveTileChanged = previous.customLiveTile != value.customLiveTile
-        if displayChanged || liveTileChanged {
+        let systemStatsChanged = previous.systemStats != value.systemStats
+        if displayChanged || liveTileChanged || systemStatsChanged {
             cancelCustomLiveTileTest()
             if value.display == .agentRadar { ensureAgentRadarMonitoringIfConfigured() }
             if let sourceKey = liveTileSourceKey(for: value) { refreshLiveTilePreview(for: sourceKey) }
@@ -572,7 +582,7 @@ final class AppModel: ObservableObject {
             let control = profile.control(id, pageID: pageID)
             if let sourceKey = liveTileSourceKey(for: control) {
                 let state = liveTileStates[sourceKey] ?? .unavailable
-                if let bitmap = liveTileRenderer.render(state),
+                if let bitmap = liveTileArtwork(state, control: control),
                    let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) {
                     images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .liveTile))
                     liveTileSlots[LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)] = fingerprint
@@ -696,7 +706,7 @@ final class AppModel: ObservableObject {
             let control = profile.control(id, pageID: pageID)
             guard let sourceKey = liveTileSourceKey(for: control) else { continue }
             let state = liveTileStates[sourceKey] ?? .unavailable
-            guard let bitmap = liveTileRenderer.render(state),
+            guard let bitmap = liveTileArtwork(state, control: control),
                   let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) else { continue }
             let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
             guard displayedLiveTileArtwork[slot] != fingerprint else { continue }
@@ -759,7 +769,13 @@ final class AppModel: ObservableObject {
 
     private func refreshLiveTilePreview(for key: LiveTileSourceKey) {
         let state = liveTileStates[key] ?? .unavailable
-        guard let bitmap = liveTileRenderer.render(state) else {
+        let bitmap: NSBitmapImageRep?
+        if key == .systemStats {
+            bitmap = systemStatsRenderer.render(state, configuration: .defaults)
+        } else {
+            bitmap = liveTileRenderer.render(state)
+        }
+        guard let bitmap else {
             var previews = liveTilePreviews
             previews.removeValue(forKey: key)
             liveTilePreviews = previews
@@ -770,6 +786,20 @@ final class AppModel: ObservableObject {
         var previews = liveTilePreviews
         previews[key] = image
         liveTilePreviews = previews
+    }
+
+    private func liveTileArtwork(_ state: LiveTileState, control: ControlProfile) -> NSBitmapImageRep? {
+        if control.display == .systemStats {
+            return systemStatsRenderer.render(state, configuration: control.systemStats)
+        }
+        return liveTileRenderer.render(state)
+    }
+
+    private func makeSystemStatsPreview(state: LiveTileState, configuration: SystemStatsConfiguration) -> NSImage? {
+        guard let bitmap = systemStatsRenderer.render(state, configuration: configuration) else { return nil }
+        let image = NSImage(size: NSSize(width: 64, height: 64))
+        image.addRepresentation(bitmap)
+        return image
     }
 
     var tokensTodaySourceSummary: String {
@@ -798,6 +828,17 @@ final class AppModel: ObservableObject {
             return "Command · updated"
         case .stale: return "Stale · last value retained"
         case .unavailable: return "Test a command to validate its JSON output"
+        }
+    }
+
+    var systemStatsSourceSummary: String {
+        switch liveTileStates[.systemStats]?.freshness ?? .unavailable {
+        case .fresh:
+            return "CPU/RAM 2 sec · SSD 60 sec"
+        case .stale:
+            return "Stale · last samples retained"
+        case .unavailable:
+            return "Waiting for native macOS counters"
         }
     }
 

@@ -94,6 +94,34 @@ struct RenderUIReview {
             to: output.appendingPathComponent("small-dark-custom-live-tile.png")
         )
 
+        var systemStatsProfile = profile
+        var systemStatsConfiguration = SystemStatsConfiguration()
+        systemStatsConfiguration.semanticColorsEnabled = true
+        systemStatsProfile.setControl(ControlProfile(
+            id: "key1",
+            title: "System Stats",
+            action: .shortcut,
+            shortcut: "⌘S",
+            display: .systemStats,
+            systemStats: systemStatsConfiguration
+        ), pageID: "page1")
+        let systemStatsModel = AppModel(previewProfile: systemStatsProfile)
+        var systemStatsState = LiveTileState.unavailable
+        systemStatsState.accept(LiveTilePayload(
+            value: "system",
+            label: "system stats",
+            systemStats: SystemStatsMetrics(cpuPercent: 34, ramPercent: 82, ssdPercent: 95)
+        ))
+        systemStatsModel.setPreviewLiveTileState(systemStatsState, for: .systemStats)
+        systemStatsModel.selectControl("key1")
+        try render(
+            MainView(model: systemStatsModel),
+            width: 960,
+            height: 680,
+            appearance: .darkAqua,
+            to: output.appendingPathComponent("small-dark-system-stats.png")
+        )
+
         var pageTwoProfile = profile
         pageTwoProfile.activePageID = "page2"
         pageTwoProfile.pages[1].name = "Build"
@@ -109,7 +137,7 @@ struct RenderUIReview {
         try setAppearance("light")
         try render(ActivityView(model: model), width: 560, height: 500, appearance: .aqua, to: output.appendingPathComponent("activity-light-minimum.png"))
 
-        print("Rendered twelve native SwiftUI review states across three window sizes and both appearances in \(output.path)")
+        print("Rendered thirteen native SwiftUI review states across three window sizes and both appearances in \(output.path)")
     }
 
     @MainActor

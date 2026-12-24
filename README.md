@@ -17,6 +17,7 @@ ShortDock uses macOS AppKit, SwiftUI, and HID APIs. It has no bundled third-part
 
 - Configure three pages of six LCD keys with custom actions, images, and text art.
 - Show local Tokscale daily token totals on a minimal Live Tile.
+- Show native CPU, RAM, and system volume utilization on a System Stats Live Tile.
 - Turn a local JSON command into a custom Live Tile with a validated preview.
 - Map B7–B9 to their matching pages or keep their existing custom actions; rotary mappings stay global.
 - Assign keyboard shortcuts, app launches, or bounded shell commands to controls.
@@ -34,6 +35,14 @@ ShortDock looks for `tokscale` on `PATH`, common Homebrew/Bun locations, and Tok
 ## Custom Live Tile
 
 Choose **Custom Live Tile** in an LCD key's Display selector, enter a local command, then select **Test command** to validate and save it. Commands print a single version 1 JSON object to standard output. Custom tiles refresh only while their page is active and the device is connected; see [the contract and local examples](docs/live-tiles.md).
+
+## System Stats live tile
+
+Choose **System Stats** in an LCD key's Display selector to show CPU, RAM, and SSD utilization. Each key can show all three metrics or a subset. Semantic warning and critical colors are optional and configurable per key; monochrome is the default. Press actions remain independent of display settings.
+
+CPU and RAM use native Mach counters sampled every two seconds. CPU utilization is calculated from busy and total counter deltas. RAM utilization follows macOS memory accounting: it includes active, inactive, speculative, wired, and compressed pages, then subtracts purgeable and file-backed pages that macOS can reclaim. This utilization percentage is distinct from the system's memory-pressure level.
+
+SSD utilization is the percentage of total blocks unavailable to unprivileged processes on `/System/Volumes/Data`, the writable primary system data volume. The disk sample refreshes every 60 seconds. This reports volume capacity use, not SSD health or wear. Multiple System Stats keys share one native sampler, and sampling stops when no System Stats key is on the active page or the N3 is disconnected.
 
 ## Build and install
 

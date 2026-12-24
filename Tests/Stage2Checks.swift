@@ -106,6 +106,8 @@ struct Stage2Checks {
         testPageTransitionSafety()
         testBlankLCDArtwork()
         testLiveTileFormattingAndState()
+        testSystemStatsConfigurationAndNativeCalculations()
+        testSystemStatsArtworkAndSamplingOverhead()
         testCustomLiveTileContractAndMigration()
         testCustomLiveTileCommandExecution()
         testCustomLiveTileCancellationStopsDescendants()
@@ -365,6 +367,151 @@ struct Stage2Checks {
         } else {
             expect(false, "custom display profile decodes")
         }
+    }
+
+    private static func testSystemStatsConfigurationAndNativeCalculations() {
+        let defaults = SystemStatsConfiguration.defaults
+        expect(defaults.metrics == Set(SystemStatsMetric.allCases), "System Stats defaults to all three metrics")
+        expect(!defaults.semanticColorsEnabled, "System Stats defaults to monochrome")
+        expect(LiveTileSourceKey.systemStats.interval == 2, "CPU and RAM use a shared two-second System Stats refresh")
+        expect(SystemStatsSampler.storageRefreshInterval == 60, "SSD capacity refreshes at a one-minute interval")
+
+        let previous = SystemStatsCPUCounters(user: 100, system: 100, idle: 800, nice: 0)
+        let current = SystemStatsCPUCounters(user: 200, system: 100, idle: 900, nice: 0)
+        expect(SystemStatsSampler.utilizationPercent(previous: previous, current: current) == 50, "CPU utilization uses busy and total counter deltas")
+        expect(SystemStatsSampler.shouldResetCPUBaseline(previousSampleUptime: nil, now: 1), "first CPU sample seeds counter deltas")
+        expect(!SystemStatsSampler.shouldResetCPUBaseline(previousSampleUptime: 10, now: 12), "regular two-second CPU samples retain their baseline")
+        expect(SystemStatsSampler.shouldResetCPUBaseline(previousSampleUptime: 10, now: 15), "page or device gaps reset CPU deltas before monitoring resumes")
+        let idle = SystemStatsCPUCounters(user: 100, system: 100, idle: 1_000, nice: 0)
+        expect(SystemStatsSampler.utilizationPercent(previous: previous, current: idle) == 0, "idle CPU deltas render as zero utilization")
+        let wrappedPrevious = SystemStatsCPUCounters(user: UInt32.max - 10, system: 0, idle: 100, nice: 0)
+        let wrappedCurrent = SystemStatsCPUCounters(user: 10, system: 0, idle: 200, nice: 0)
+        expect(SystemStatsSampler.utilizationPercent(previous: wrappedPrevious, current: wrappedCurrent) == 17, "CPU counter wrap uses unsigned sampling deltas")
+
+        let ram = SystemStatsSampler.memoryUtilizationPercent(
+            totalBytes: 16_000,
+            activePages: 4,
+            inactivePages: 3,
+            speculativePages: 1,
+            wiredPages: 2,
+            compressedPages: 2,
+            purgeablePages: 1,
+            externalPages: 2,
+            pageSize: 1_000
+        )
+        expect(ram == 56, "RAM utilization excludes purgeable and file-backed reclaimable pages")
+        expect(SystemStatsSampler.storageUtilizationPercent(totalBlocks: 1_000, availableBlocks: 250) == 75, "SSD utilization uses total minus available Data-volume blocks")
+        expect(SystemStatsSampler.storageUtilizationPercent(totalBlocks: 0, availableBlocks: 0) == nil, "invalid storage capacity stays unavailable")
+
+        var configuration = SystemStatsConfiguration(metrics: [.cpu, .ram])
+        configuration.semanticColorsEnabled = true
+        configuration.setWarningThreshold(90)
+        expect(configuration.metrics == [.cpu, .ram] && configuration.criticalThresholdPercent > 90, "per-key metric and threshold preferences remain bounded")
+        let control = ControlProfile(id: "key2", action: .shortcut, shortcut: "⌘2", display: .systemStats, systemStats: configuration)
+        if let encoded = try? JSONEncoder().encode(control),
+           let decoded = try? JSONDecoder().decode(ControlProfile.self, from: encoded) {
+            expect(decoded.display == .systemStats && decoded.systemStats == configuration, "System Stats display preferences round trip per key")
+            expect(decoded.action == .shortcut && decoded.shortcut == "⌘2", "System Stats preserves the independently configured press action")
+        } else {
+            expect(false, "System Stats settings encode and decode")
+        }
+        let legacy = Data(#"{"id":"key3","display":"systemStats"}"#.utf8)
+        if let decoded = try? JSONDecoder().decode(ControlProfile.self, from: legacy) {
+            expect(decoded.systemStats == .defaults, "System Stats profiles without options receive monochrome defaults")
+        } else {
+            expect(false, "System Stats display decodes without settings")
+        }
+    }
+
+    private static func testSystemStatsArtworkAndSamplingOverhead() {
+        let renderer = SystemStatsArtworkRenderer()
+        var state = LiveTileState.unavailable
+        state.accept(LiveTilePayload(
+            value: "system",
+            label: "system stats",
+            systemStats: SystemStatsMetrics(cpuPercent: 37, ramPercent: 81, ssdPercent: 96)
+        ))
+        let monochrome = renderer.render(state, configuration: .defaults)
+        var semanticConfiguration = SystemStatsConfiguration()
+        semanticConfiguration.semanticColorsEnabled = true
+        let semantic = renderer.render(state, configuration: semanticConfiguration)
+        var staleState = state
+        staleState.markCollectionFailed()
+        let stale = renderer.render(staleState, configuration: .defaults)
+        let unavailable = renderer.render(.unavailable, configuration: .defaults)
+        guard let monochrome,
+              let semantic,
+              let stale,
+              let unavailable,
+              monochrome.pixelsWide == 64,
+              monochrome.pixelsHigh == 64,
+              let corner = monochrome.colorAt(x: 1, y: 1)?.usingColorSpace(.deviceRGB),
+              let freshFingerprint = UniversalLiveTileRenderer.fingerprint(of: monochrome),
+              let semanticFingerprint = UniversalLiveTileRenderer.fingerprint(of: semantic),
+              let staleFingerprint = UniversalLiveTileRenderer.fingerprint(of: stale),
+              let unavailableFingerprint = UniversalLiveTileRenderer.fingerprint(of: unavailable) else {
+            expect(false, "render 64 × 64 System Stats fresh, semantic, stale, and unavailable states")
+            return
+        }
+        expect(corner.redComponent == 0 && corner.greenComponent == 0 && corner.blueComponent == 0, "System Stats uses a pure black LCD background")
+        expect(freshFingerprint != semanticFingerprint, "configured semantic colors distinguish elevated values")
+        expect(freshFingerprint != staleFingerprint, "stale System Stats values have a distinct rendered state")
+        expect(staleFingerprint != unavailableFingerprint, "stale values remain distinguishable from unavailable samples")
+        expect(!containsChromaticPixel(monochrome), "default System Stats values remain monochrome")
+        expect(containsChromaticPixel(semantic), "semantic colors appear only in elevated resource values")
+        expect(!containsChromaticPixel(semantic, yRange: 8..<24), "CPU remains monochrome below the warning threshold")
+        expect(containsChromaticPixel(semantic, yRange: 24..<40), "RAM warning color appears in the middle row")
+        expect(containsChromaticPixel(semantic, yRange: 40..<56), "SSD critical color appears in the bottom row")
+        expect(
+            containsForegroundPixel(monochrome, yRange: 8..<24)
+                && containsForegroundPixel(monochrome, yRange: 24..<40)
+                && containsForegroundPixel(monochrome, yRange: 40..<56),
+            "CPU, RAM, and SSD render in three separate vertical rows"
+        )
+        expect(
+            UniversalLiveTileRenderer.fingerprint(of: renderer.render(state, configuration: .defaults)!) == freshFingerprint,
+            "unchanged System Stats content keeps the same render fingerprint"
+        )
+
+        let sampler = SystemStatsSampler()
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var successfulSamples = 0
+        var latestSample: SystemStatsMetrics?
+        for _ in 0..<100 {
+            if let sample = try? sampler.sample(now: startedAt) {
+                successfulSamples += 1
+                latestSample = sample
+            }
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+        expect(successfulSamples == 100 && elapsed < 5, "100 native System Stats samples complete within a bounded review interval")
+        print(String(format: "System Stats native collection overhead: %.3f ms per sample", elapsed * 10))
+        Thread.sleep(forTimeInterval: SystemStatsSampler.cpuAndRAMRefreshInterval)
+        latestSample = try? sampler.sample()
+        if let latestSample {
+            print("System Stats native sample: CPU \(latestSample.cpuPercent.map { "\($0)%" } ?? "—") · RAM \(latestSample.ramPercent.map { "\($0)%" } ?? "—") · SSD \(latestSample.ssdPercent.map { "\($0)%" } ?? "—")")
+        }
+    }
+
+    private static func containsChromaticPixel(_ bitmap: NSBitmapImageRep, yRange: Range<Int>? = nil) -> Bool {
+        for y in yRange ?? (0..<bitmap.pixelsHigh) {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if abs(color.redComponent - color.greenComponent) > 0.08
+                    || abs(color.greenComponent - color.blueComponent) > 0.08 { return true }
+            }
+        }
+        return false
+    }
+
+    private static func containsForegroundPixel(_ bitmap: NSBitmapImageRep, yRange: Range<Int>) -> Bool {
+        for y in yRange {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if max(color.redComponent, max(color.greenComponent, color.blueComponent)) > 0.25 { return true }
+            }
+        }
+        return false
     }
 
     private static func testCustomLiveTileCommandExecution() {

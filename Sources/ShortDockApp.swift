@@ -495,6 +495,8 @@ struct MainView: View {
                 agentRadarDisplayEditor
             case .tokensToday:
                 tokensTodayDisplayEditor
+            case .systemStats:
+                systemStatsDisplayEditor
             case .customLiveTile:
                 customLiveTileEditor
             }
@@ -587,6 +589,123 @@ struct MainView: View {
             summary: model.tokensTodaySourceSummary,
             accessibilityLabel: "Tokens Today LCD preview"
         )
+    }
+
+    private var systemStatsDisplayEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            liveTilePreviewRow(
+                image: model.liveTilePreview(for: selected),
+                summary: model.systemStatsSourceSummary,
+                accessibilityLabel: "System Stats LCD preview"
+            )
+
+            HStack(spacing: 8) {
+                Text("Metrics")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                ForEach(SystemStatsMetric.allCases) { metric in
+                    Toggle(metric.title, isOn: Binding(
+                        get: { selected.systemStats.metrics.contains(metric) },
+                        set: { enabled in
+                            model.updateControl(model.selectedControlID) { control in
+                                if enabled {
+                                    control.systemStats.metrics.insert(metric)
+                                } else if control.systemStats.metrics.count > 1 {
+                                    control.systemStats.metrics.remove(metric)
+                                }
+                            }
+                        }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Toggle("Color elevated values", isOn: Binding(
+                get: { selected.systemStats.semanticColorsEnabled },
+                set: { enabled in
+                    model.updateControl(model.selectedControlID) { $0.systemStats.semanticColorsEnabled = enabled }
+                }
+            ))
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+
+            if selected.systemStats.semanticColorsEnabled {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("Warn ≥")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Warning threshold", selection: Binding(
+                            get: { selected.systemStats.warningThresholdPercent },
+                            set: { value in
+                                model.updateControl(model.selectedControlID) { $0.systemStats.setWarningThreshold(value) }
+                            }
+                        )) {
+                            ForEach([60, 70, 75, 80, 85, 90, 95], id: \.self) { value in
+                                Text("\(value)%").tag(value)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        Text("Color")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Warning color", selection: Binding(
+                            get: { selected.systemStats.warningColor },
+                            set: { value in model.updateControl(model.selectedControlID) { $0.systemStats.warningColor = value } }
+                        )) {
+                            ForEach(SystemStatsSemanticColor.allCases) { color in
+                                Text(color.title).tag(color)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("Critical ≥")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Critical threshold", selection: Binding(
+                            get: { selected.systemStats.criticalThresholdPercent },
+                            set: { value in
+                                model.updateControl(model.selectedControlID) { $0.systemStats.setCriticalThreshold(value) }
+                            }
+                        )) {
+                            let choices = Set([selected.systemStats.criticalThresholdPercent, 80, 85, 90, 95, 100]
+                                .filter { $0 > selected.systemStats.warningThresholdPercent })
+                            ForEach(choices.sorted(), id: \.self) { value in
+                                Text("\(value)%").tag(value)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        Text("Color")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Critical color", selection: Binding(
+                            get: { selected.systemStats.criticalColor },
+                            set: { value in model.updateControl(model.selectedControlID) { $0.systemStats.criticalColor = value } }
+                        )) {
+                            ForEach(SystemStatsSemanticColor.allCases) { color in
+                                Text(color.title).tag(color)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+
+            Text("RAM excludes reclaimable file cache; SSD uses Data volume capacity.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var customLiveTileEditor: some View {

@@ -17,6 +17,7 @@ swiftc \
   "$ROOT_DIR/Sources/LCDPageTransition.swift" \
   "$ROOT_DIR/Sources/LCDArtworkPipeline.swift" \
   "$ROOT_DIR/Sources/LiveTiles.swift" \
+  "$ROOT_DIR/Sources/SystemStats.swift" \
   "$ROOT_DIR/Sources/HIDInputParser.swift" \
   "$ROOT_DIR/Sources/KeyArtRenderer.swift" \
   "$ROOT_DIR/Sources/ShellCommandRunner.swift" \

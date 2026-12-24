@@ -48,3 +48,11 @@ printf '%s\n' '{"version":1,"value":"42%","label":"fixture","status":"normal"}'
 ```
 
 Tokens Today remains a specialized Tokscale provider. It shares the Live Tile state, 64 × 64 renderer, page gating, frame deduplication, and HID orientation path, while preserving Tokscale's local daily aggregation and executable discovery.
+
+## System Stats
+
+System Stats uses native macOS Mach counters and does not launch Stats.app, shell commands, or subprocesses. CPU utilization comes from deltas between successive aggregate user, system, idle, and nice tick counters. RAM utilization is based on active, inactive, speculative, wired, and compressed pages, minus purgeable and file-backed pages, relative to `hw.memsize`. This estimates memory in use after reclaimable cache; it is not the kernel's actual memory-pressure level.
+
+The SSD percentage is `(total blocks - blocks available to unprivileged processes) / total blocks` from `statfs` on `/System/Volumes/Data`. This defines the primary storage volume as macOS's writable Data volume and includes capacity reserved from ordinary user processes as unavailable. APFS shared-container behavior and volume quotas are reflected by the mounted volume's `statfs` values. CPU and RAM update every 2 seconds, while storage capacity updates every 60 seconds. A single shared sampler serves all System Stats keys on the active page.
+
+Each key stores its own metric selection, warning and critical thresholds, and semantic colors. The default output is monochrome and displays CPU, RAM, and SSD vertically on a pure black 64 × 64 frame. System Stats uses the common Live Tile stale and unavailable states, render fingerprint deduplication, page transition gate, JPEG orientation correction, and HID output queue.
