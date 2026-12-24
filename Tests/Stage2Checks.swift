@@ -964,7 +964,12 @@ struct Stage2Checks {
             NetworkInterfaceByteCounters(name: "utun9", receivedBytes: 300, transmittedBytes: 300),
             NetworkInterfaceByteCounters(name: "lo0", receivedBytes: 400, transmittedBytes: 400, isLoopback: true),
         ])
-        expect(selected.map(\.name) == ["utun9"], "VPN tunnel counters take precedence over encrypted physical counters and duplicate tunnels")
+        expect(selected.map(\.name) == ["en0"], "physical counters are preferred so idle VPN tunnels cannot hide link traffic")
+        let tunnelFallback = NetworkInterfaceSelector.select(from: [
+            NetworkInterfaceByteCounters(name: "utun2", receivedBytes: 600, transmittedBytes: 600),
+            NetworkInterfaceByteCounters(name: "utun9", receivedBytes: 300, transmittedBytes: 300),
+        ])
+        expect(tunnelFallback.map(\.name) == ["utun2"], "without physical interfaces the tunnel with observed traffic is selected")
         let disconnectedInterfaces = NetworkInterfaceSelector.select(from: [
             NetworkInterfaceByteCounters(name: "en0", receivedBytes: 0, transmittedBytes: 0, isRunning: false),
             NetworkInterfaceByteCounters(name: "lo0", receivedBytes: 0, transmittedBytes: 0, isLoopback: true),

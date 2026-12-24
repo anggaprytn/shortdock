@@ -73,16 +73,38 @@ enum NetworkInterfaceSelector {
         let eligible = interfaces.filter {
             $0.isUp && $0.isRunning && !$0.isLoopback
         }
-        let tunnels = eligible.filter { isTunnel($0.name) }
-        if let selectedTunnel = tunnels.max(by: { tunnelRank($0.name) < tunnelRank($1.name) }) {
-            // A utun interface carries the original IP traffic while the
-            // physical interface carries its encrypted envelope. Counting both
-            // would report the same transfer twice.
-            return [selectedTunnel]
-        }
-        return eligible
-            .filter { $0.name.hasPrefix("en") && $0.name.dropFirst(2).allSatisfy(\.isNumber) }
+        let physical = eligible
+            .filter { isPhysicalInterface($0.name) }
             .sorted { $0.name < $1.name }
+        if !physical.isEmpty {
+            // Count traffic at the physical link. VPN interfaces can be
+            // numerous and report only their own logical route; selecting one
+            // by utun suffix can silently choose an idle tunnel. The physical
+            // counters include VPN traffic once, as encrypted link traffic.
+            return physical
+        }
+
+        // A tunnel is a fallback only when the system exposes no eligible
+        // physical interface. Prefer the tunnel with the most observed bytes
+        // so an idle, higher-numbered utun cannot mask the active one.
+        let tunnels = eligible.filter { isTunnel($0.name) }
+        guard let selectedTunnel = tunnels.max(by: { lhs, rhs in
+            let lhsBytes = totalBytes(lhs)
+            let rhsBytes = totalBytes(rhs)
+            return lhsBytes == rhsBytes
+                ? tunnelRank(lhs.name) < tunnelRank(rhs.name)
+                : lhsBytes < rhsBytes
+        }) else { return [] }
+        return [selectedTunnel]
+    }
+
+    private static func isPhysicalInterface(_ name: String) -> Bool {
+        name.hasPrefix("en") && name.dropFirst(2).allSatisfy(\.isNumber)
+    }
+
+    private static func totalBytes(_ interface: NetworkInterfaceByteCounters) -> UInt64 {
+        let (total, overflow) = interface.receivedBytes.addingReportingOverflow(interface.transmittedBytes)
+        return overflow ? UInt64.max : total
     }
 
     private static func isTunnel(_ name: String) -> Bool {
