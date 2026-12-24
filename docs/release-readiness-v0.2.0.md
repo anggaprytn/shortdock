@@ -4,7 +4,7 @@ Audit date: 2026-12-25. The feature freeze is in effect. Sentinel remains deferr
 
 ## Recommendation
 
-**Release hold while GitHub Actions verifies the SDK portability fix below.** Local Stage 2 passes, the signed candidate is version 0.2.0/build 3, and the previous working bundle was preserved. The owner reports manually testing the current application and confirming that existing functionality works. The detailed physical acceptance matrix was not recorded here, and no seven-day endurance test has been performed. ShortDock was not launched or restarted during release preparation.
+**Release hold while GitHub Actions verifies the two CI portability fixes below.** Local Stage 2 passes, the signed candidate is version 0.2.0/build 3, and the previous working bundle was preserved. The owner reports manually testing the current application and confirming that existing functionality works. The detailed physical acceptance matrix was not recorded here, and no seven-day endurance test has been performed. ShortDock was not launched or restarted during release preparation.
 
 ## Confirmed defects and severity
 
@@ -16,6 +16,7 @@ Audit date: 2026-12-25. The feature freeze is in effect. Sentinel remains deferr
 | Medium | HTTP 429 responses did not honor `Retry-After`. | Fixed. Retry delay is parsed and shared across the three schedules; absent or invalid headers use a 60-second fallback. |
 | Medium | Portable backup and pre-import recovery snapshots omitted Coolify deployment and failure acknowledgment state. | Fixed in the previous audit. Non-secret state is exported and restored; Keychain credentials remain excluded. |
 | Medium | The macOS 15 Intel CI SDK did not expose `swapped_count` on its imported VM statistics struct, so the Stage 2 target failed to compile. | Fixed by deriving the same revision-one Mach statistics word count from the preceding stable field. Local Stage 2, x86_64 SDK typecheck, and signed build pass; GitHub Actions must confirm the Intel SDK build before publication. |
+| Low | Stage 2 compiled Spotify's metadata AppleScript through the installed app dictionary even when Spotify was absent; the CI runner has no Spotify installation. | Fixed by skipping dictionary compilation when Spotify is unavailable while continuing to verify the script's source fields. GitHub Actions must confirm the environment-independent test. |
 
 Provider API and physical acceptance risks remain below.
 
@@ -38,8 +39,8 @@ The one-application mock returned 28,422 bytes across one discovery, one active,
 
 | Validation | Measured result | Scope |
 | --- | ---: | --- |
-| Active detection | 10.8–13.8 ms | Three fixture runs with accelerated schedules and an 8 ms request delay. |
-| Historical terminal detection | 21.5–22.1 ms | Three fixture runs with accelerated schedules; after fixture discovery. |
+| Active detection | 10.8–13.8 ms | Four fixture runs with accelerated schedules and an 8 ms request delay. |
+| Historical terminal detection | 21.5–22.1 ms | Four fixture runs with accelerated schedules; after fixture discovery. |
 | Peak concurrent GETs | 2 observed; code bound 3 | Independent schedules; one request per schedule. |
 | History request burst | 1 concurrent | Serialized pagination fixture. |
 | Pagination beyond the first page | 2 GETs found a terminal failure at offset 25 | 30-row fixture with an explicit `skip=25` response. |
@@ -48,7 +49,7 @@ The one-application mock returned 28,422 bytes across one discovery, one active,
 | 429 handling | `Retry-After: 17` parsed as 17 seconds | Fixture response. |
 | Disconnect/reconnect/outage | Passed | Local fixture; polling stops, resumes immediately, and recovers after 503. |
 | Unchanged LCD output | 1 frame across 10 polls | Render fingerprint deduplication fixture. |
-| Coolify persistence | 3.22–7.28 ms wall / 3.01–3.99 ms CPU per save | Three atomic saves of a 341-deployment fixture. |
+| Coolify persistence | 3.19–7.28 ms wall / 3.01–3.99 ms CPU per save | Four local atomic saves of a 341-deployment fixture. |
 
 These request counts and timings come from fixtures and schedule arithmetic, not production Coolify traffic. Active deployments are detected on the configured cadence. A deployment that starts and finishes between active polls can be discovered later by historical reconciliation: typically within one five-minute history interval for an existing app, and within up to five minutes of application discovery plus scan time for a newly added app. The page budget and API ordering limits below are detection gaps, not proof of complete history.
 
@@ -72,13 +73,13 @@ The active page shares one provider instance per source key. Coolify is shared b
 | --- | --- | --- |
 | Agent Radar | Local event stream | Unix socket subscription; remains active while disconnected if configured. |
 | Tokens Today | 60 seconds | Up to 1,440 Tokscale subprocesses/day while active. |
-| Network | 1-second throughput, 15-second latency | Up to 86,400 local samples and 5,760 TCP probes/day. Three Stage 2 runs measured 0.156–0.176 ms wall/sample and 15.611–17.487 ms process CPU per 100 samples. |
+| Network | 1-second throughput, 15-second latency | Up to 86,400 local samples and 5,760 TCP probes/day. Four Stage 2 runs measured 0.156–0.177 ms wall/sample and 15.611–17.726 ms process CPU per 100 samples. |
 | System Stats | 2 seconds; disk every 60 seconds | Up to 43,200 native samples/day; Stage 2 measured 0.004 ms per native sample. |
 | Spotify Now Playing | 2.5 seconds while active | AppleScript metadata reads; album art is requested only on an uncached cover URL. |
 | Coolify Deployments | Configured active interval; discovery/history every five minutes | Counts above; bounded history pagination and up to four rotating on-demand detail lookups per active poll. |
 | Custom Live Tiles | 10–3,600 seconds; default 60 | One subprocess per refresh, global limit of two local commands. User-authored commands may perform their own network work. |
 
-Spotify source artwork is held in a 16-entry/8 MiB in-memory LRU; rendered frames are capped at 24 entries/384 KiB; failed-artwork retry records are capped at 32. These are implementation bounds. The test harness did not inspect private live-process cache occupancy. Custom Live Tile command fixtures took 27.74–33.03 ms per refresh across runs; unchanged Coolify render fixtures produced one LCD fingerprint across ten polls.
+Spotify source artwork is held in a 16-entry/8 MiB in-memory LRU; rendered frames are capped at 24 entries/384 KiB; failed-artwork retry records are capped at 32. These are implementation bounds. The test harness did not inspect private live-process cache occupancy. Custom Live Tile command fixtures took 27.74–34.74 ms per refresh across runs; unchanged Coolify render fixtures produced one LCD fingerprint across ten polls.
 
 The previous read-only process sample on a static-art page showed about 0.59 seconds cumulative CPU over 10 seconds and 29.6–63.2 MiB RSS. That sample did not attribute work to providers and did not cover all providers active together. No live subprocess or production network tracing was performed for this change.
 

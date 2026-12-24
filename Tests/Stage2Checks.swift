@@ -1417,9 +1417,13 @@ struct Stage2Checks {
               : "Spotify AppleScript syntax compilation skipped; Spotify is not installed")
         expect(MacroRunner.spotifyScriptSource(for: .volumeUp) == nil, "volume actions never construct AppleScript or native media events")
         expect(LiveTileSourceKey.spotifyNowPlaying.interval == 2.5, "Spotify Now Playing polls every 2.5 seconds")
-        let metadataScript = NSAppleScript(source: SpotifyNowPlayingProvider.metadataAppleScriptSource)
-        var metadataCompileError: NSDictionary?
-        expect(metadataScript?.compileAndReturnError(&metadataCompileError) == true, "Spotify playback metadata AppleScript compiles without sending an event")
+        if spotifyInstalled {
+            let metadataScript = NSAppleScript(source: SpotifyNowPlayingProvider.metadataAppleScriptSource)
+            var metadataCompileError: NSDictionary?
+            expect(metadataScript?.compileAndReturnError(&metadataCompileError) == true, "Spotify playback metadata AppleScript compiles without sending an event")
+        } else {
+            print("Spotify metadata AppleScript dictionary compilation skipped; Spotify is not installed")
+        }
         for property in ["player state", "current track", "id of currentTrack", "name of currentTrack", "artist of currentTrack", "album of currentTrack", "artwork url of currentTrack"] {
             expect(SpotifyNowPlayingProvider.metadataAppleScriptSource.contains(property), "Spotify metadata query includes \(property)")
         }
