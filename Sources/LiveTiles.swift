@@ -17,6 +17,7 @@ struct LiveTilePayload: Equatable, Sendable {
     let status: LiveTileStatus?
     let systemStats: SystemStatsMetrics?
     let network: NetworkLiveMetrics?
+    let spotify: SpotifyNowPlayingSnapshot?
 
     init(
         version: Int = 1,
@@ -24,7 +25,8 @@ struct LiveTilePayload: Equatable, Sendable {
         label: String? = nil,
         status: LiveTileStatus? = nil,
         systemStats: SystemStatsMetrics? = nil,
-        network: NetworkLiveMetrics? = nil
+        network: NetworkLiveMetrics? = nil,
+        spotify: SpotifyNowPlayingSnapshot? = nil
     ) {
         self.version = version
         self.value = value
@@ -32,6 +34,7 @@ struct LiveTilePayload: Equatable, Sendable {
         self.status = status
         self.systemStats = systemStats
         self.network = network
+        self.spotify = spotify
     }
 }
 
@@ -108,6 +111,7 @@ enum LiveTileSourceKey: Hashable {
     case systemStats
     case network(NetworkLiveTileConfiguration)
     case custom(CustomLiveTileConfiguration)
+    case spotifyNowPlaying
 
     var interval: TimeInterval {
         switch self {
@@ -115,6 +119,7 @@ enum LiveTileSourceKey: Hashable {
         case .systemStats: return SystemStatsSampler.cpuAndRAMRefreshInterval
         case .network: return NetworkLiveTileSampler.throughputRefreshInterval
         case .custom(let configuration): return TimeInterval(configuration.refreshIntervalSeconds)
+        case .spotifyNowPlaying: return SpotifyNowPlayingProvider.refreshInterval
         }
     }
 
@@ -124,6 +129,7 @@ enum LiveTileSourceKey: Hashable {
         case .systemStats: return SystemStatsLiveTileDataSource()
         case .network(let configuration): return NetworkLiveTileDataSource(configuration: configuration)
         case .custom(let configuration): return CustomLiveTileDataSource(configuration: configuration)
+        case .spotifyNowPlaying: return SpotifyNowPlayingDataSource()
         }
     }
 }
@@ -139,6 +145,7 @@ final class LiveTileMonitor {
     private var isRefreshing = false
     private var cancellationToken: LiveTileCancellationToken?
     private var generation: UInt64 = 0
+    private var immediateRefreshPending = false
 
     private(set) var state = LiveTileState.unavailable
     private(set) var isEnabled = false
@@ -166,6 +173,19 @@ final class LiveTileMonitor {
         if state != previousState { onStateChange?(state) }
 
         let activeGeneration = generation
+        startRefreshLoop(generation: activeGeneration)
+    }
+
+    func requestImmediateRefresh() {
+        guard isEnabled, !immediateRefreshPending else { return }
+        immediateRefreshPending = true
+        generation &+= 1
+        refreshLoop?.cancel()
+        let activeGeneration = generation
+        startRefreshLoop(generation: activeGeneration)
+    }
+
+    private func startRefreshLoop(generation activeGeneration: UInt64) {
         refreshLoop = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self, self.isEnabled, self.generation == activeGeneration else { return }
@@ -204,6 +224,7 @@ final class LiveTileMonitor {
         }.value
         if cancellationToken === token { cancellationToken = nil }
         isRefreshing = false
+        immediateRefreshPending = false
 
         guard isEnabled, generation == requestedGeneration else { return true }
         let previousState = state

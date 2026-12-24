@@ -25,7 +25,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>ShortDock sends Spotify playback controls when you use a rotary action assigned to Spotify.</string>
+	<string>ShortDock reads Spotify playback metadata and album artwork for a configured Spotify Now Playing display and sends playback controls when you use a Spotify rotary action.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

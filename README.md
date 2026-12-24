@@ -16,6 +16,7 @@ ShortDock uses macOS AppKit, SwiftUI, and HID APIs. It has no bundled third-part
 ## Capabilities
 
 - Configure three pages of six LCD keys with custom actions, images, and text art.
+- Show Spotify album art in a Spotify Now Playing Live Tile while keeping each key's action and static fallback artwork separately configurable.
 - Show local Tokscale daily token totals on a minimal Live Tile.
 - Show native CPU, RAM, and system volume utilization on a System Stats Live Tile.
 - Show upload, download, and TCP round-trip time on a Network Live Tile.
@@ -35,6 +36,12 @@ The lower buttons and rotary controls are implemented from community protocol no
 Enable **Tokens Today** in an LCD key's inspector. ShortDock runs Tokscale's local JSON report with `--today --offline`, so daily boundaries follow Tokscale's configured local bucket timezone and the report does not request network data. The tile refreshes every 60 seconds while its page is active and the N3 is connected. It uses Tokscale's supported client IDs together, independent of Tokscale's personal default client filter.
 
 ShortDock looks for `tokscale` on `PATH`, common Homebrew/Bun locations, and Tokscale's Bun package cache. Set `SHORTDOCK_TOKSCALE_PATH` to an executable path when it is installed elsewhere. A valid empty report displays `0`; a missing or failing CLI displays unavailable data, and later failures preserve the last value with a stale label.
+
+## Spotify Now Playing live tile
+
+Choose **Spotify Now Playing** in an LCD key's Display selector. ShortDock reads the installed Spotify AppleScript dictionary for player state, track ID, title, artist, album, and artwork URL. It does not use Spotify Web API credentials or launch Spotify to collect metadata. The key's Action selector stays independent, and its configured static artwork remains the fallback when Spotify is stopped or closed, Automation access is denied, or album art is unavailable.
+
+The shared Spotify provider polls every 2.5 seconds only while at least one configured key is on the active page and the N3 is connected. Playing uses full-bleed 64 × 64 album art; paused keeps the same art with a small pause mark. Track and artist metadata appear in the application inspector, outside the LCD. Artwork requests are limited to Spotify image hosts, 2 MB, 4 seconds, and 4096 × 4096 pixels. Successful covers use a bounded 16-entry, 8 MB in-memory cache; failed requests retry after 20 seconds. Repeated frames pass through the existing fingerprint deduplication and serialized HID path.
 
 ## Custom Live Tile
 

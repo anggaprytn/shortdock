@@ -53,6 +53,8 @@ final class AppModel: ObservableObject {
     private var radarBenchmarkSlot: LCDArtworkSlot?
     private var radarBenchmarkShouldRestoreArtwork = true
     private var appActivationObserver: NSObjectProtocol?
+    private var workspaceWillSleepObserver: NSObjectProtocol?
+    private var workspaceDidWakeObserver: NSObjectProtocol?
     private var backupInspection: PortableBackupInspection?
     private var configurationWritesBlocked = false
 
@@ -173,12 +175,17 @@ final class AppModel: ObservableObject {
             let eventProfileID = self.profile.id
             let eventPageID = self.profile.activePageID
             let showsVolumeFeedback = Self.isSystemVolumeFeedbackAction(id: id, control: control)
+            let requestsSpotifyRefresh = control.action == .systemMediaKey
+                && [.previousTrack, .playPause, .nextTrack].contains(control.systemMediaKey)
             self.runner.run(control) { [weak self] dispatched in
                 guard dispatched, let self else { return }
                 if showsVolumeFeedback,
                    self.profile.id == eventProfileID,
                    self.profile.activePageID == eventPageID {
                     self.showSystemVolumeFeedback(profileID: eventProfileID, pageID: eventPageID)
+                }
+                if requestsSpotifyRefresh {
+                    self.requestSpotifyNowPlayingRefresh()
                 }
                 guard let radarSlot, let visibleRadarFrame,
                       self.profile.id == radarSlot.profileID,
@@ -200,6 +207,7 @@ final class AppModel: ObservableObject {
             self.cancelCustomLiveTileTest()
             self.liveTileMonitors.values.forEach { $0.setEnabled(false) }
             self.liveTileMonitors.removeAll()
+            self.invalidateSpotifyNowPlayingState()
             self.cancelRadarAnimationBenchmark(restoreArtwork: false)
         }
         appActivationObserver = NotificationCenter.default.addObserver(
@@ -209,6 +217,31 @@ final class AppModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshInputPermissionStatus()
+            }
+        }
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceWillSleepObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: NSWorkspace.shared,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.liveTileMonitors.values.forEach { $0.setEnabled(false) }
+                self.liveTileMonitors.removeAll()
+                self.invalidateSpotifyNowPlayingState()
+            }
+        }
+        workspaceDidWakeObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: NSWorkspace.shared,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, self.device.isConnected else { return }
+                self.syncConfiguredImages()
+                self.configureLiveTileMonitoring()
             }
         }
         herdrProvider.onUpdate = { [weak self] update in
@@ -233,6 +266,9 @@ final class AppModel: ObservableObject {
         if let appActivationObserver {
             NotificationCenter.default.removeObserver(appActivationObserver)
         }
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        if let workspaceWillSleepObserver { workspaceCenter.removeObserver(workspaceWillSleepObserver) }
+        if let workspaceDidWakeObserver { workspaceCenter.removeObserver(workspaceDidWakeObserver) }
     }
 
     func refreshInputPermissionStatus() {
@@ -297,6 +333,8 @@ final class AppModel: ObservableObject {
             return .network(control.network)
         case .customLiveTile:
             return .custom(control.customLiveTile)
+        case .spotifyNowPlaying:
+            return .spotifyNowPlaying
         case .staticArtwork, .agentRadar:
             return nil
         }
@@ -304,6 +342,18 @@ final class AppModel: ObservableObject {
 
     func liveTilePreview(for control: ControlProfile) -> NSImage? {
         guard let key = liveTileSourceKey(for: control) else { return nil }
+        if key == .spotifyNowPlaying {
+            let state = liveTileStates[key] ?? .unavailable
+            if let bitmap = SpotifyNowPlayingArtworkRenderer.render(state.payload?.spotify) {
+                return Self.image(from: bitmap)
+            }
+            guard let keyNumber = Int(control.id.dropFirst(3)), (1...6).contains(keyNumber),
+                  let bitmap = KeyArtRenderer.makeBitmap(
+                    title: control.title.isEmpty ? "Key \(keyNumber)" : control.title,
+                    iconURL: iconURL(for: control.id, pageID: profile.activePageID)
+                  ) else { return nil }
+            return Self.image(from: bitmap)
+        }
         if control.display == .systemStats {
             return makeSystemStatsPreview(
                 state: liveTileStates[key] ?? .unavailable,
@@ -313,9 +363,50 @@ final class AppModel: ObservableObject {
         return liveTilePreviews[key]
     }
 
+    var spotifyNowPlayingSnapshot: SpotifyNowPlayingSnapshot? {
+        liveTileStates[.spotifyNowPlaying]?.payload?.spotify
+    }
+
+    var spotifyNowPlayingSourceSummary: String {
+        guard let snapshot = spotifyNowPlayingSnapshot else { return "Waiting for Spotify playback metadata" }
+        switch snapshot.state {
+        case .playing:
+            return snapshot.hasDisplayableArtwork ? "Playing · album artwork live" : "Playing · static artwork fallback"
+        case .paused:
+            return snapshot.hasDisplayableArtwork ? "Paused · album artwork retained" : "Paused · static artwork fallback"
+        case .stopped:
+            return "Spotify stopped · static artwork shown"
+        case .closed:
+            return "Spotify is closed · static artwork shown"
+        case .automationDenied:
+            return "Spotify Automation access was denied · static artwork shown"
+        case .unavailable:
+            return "Spotify metadata unavailable · static artwork shown"
+        }
+    }
+
     func liveTileState(for control: ControlProfile) -> LiveTileState {
         guard let key = liveTileSourceKey(for: control) else { return .unavailable }
         return liveTileStates[key] ?? .unavailable
+    }
+
+    private static func image(from bitmap: NSBitmapImageRep) -> NSImage {
+        let image = NSImage(size: NSSize(width: 64, height: 64))
+        image.addRepresentation(bitmap)
+        return image
+    }
+
+    private func invalidateSpotifyNowPlayingState() {
+        var states = liveTileStates
+        states[.spotifyNowPlaying] = .unavailable
+        liveTileStates = states
+        var previews = liveTilePreviews
+        previews.removeValue(forKey: .spotifyNowPlaying)
+        liveTilePreviews = previews
+    }
+
+    private func requestSpotifyNowPlayingRefresh() {
+        liveTileMonitors[.spotifyNowPlaying]?.requestImmediateRefresh()
     }
 
     func cancelShellCommand() {
@@ -577,6 +668,7 @@ final class AppModel: ObservableObject {
 
     func setActivePage(_ pageID: String) {
         guard profile.selectPage(pageID) else { return }
+        invalidateSpotifyNowPlayingState()
         cancelSystemVolumeFeedback(restoreUnderlying: false)
         cancelCustomLiveTileTest()
         cancelRadarAnimationBenchmark(restoreArtwork: false)
@@ -595,6 +687,7 @@ final class AppModel: ObservableObject {
 
     private func movePage(by offset: Int) {
         guard profile.movePage(by: offset) else { return }
+        invalidateSpotifyNowPlayingState()
         cancelSystemVolumeFeedback(restoreUnderlying: false)
         cancelCustomLiveTileTest()
         persist()
@@ -620,6 +713,7 @@ final class AppModel: ObservableObject {
         cancelCustomLiveTileTest()
         do {
             profile = try profiles.create(named: name)
+            invalidateSpotifyNowPlayingState()
             UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
             profileNames = try profiles.names()
             selectedControlID = "key1"
@@ -662,6 +756,7 @@ final class AppModel: ObservableObject {
             }
         }
         profile = newProfile
+        invalidateSpotifyNowPlayingState()
         UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         selectedControlID = "key1"
         configurationWritesBlocked = false
@@ -874,9 +969,20 @@ final class AppModel: ObservableObject {
             let control = profile.control(id, pageID: pageID)
             if let sourceKey = liveTileSourceKey(for: control) {
                 let state = liveTileStates[sourceKey] ?? .unavailable
-                if let bitmap = liveTileArtwork(state, control: control),
-                   let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) {
-                    images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .liveTile))
+                if let presentation = liveTilePresentation(
+                    for: key,
+                    pageID: pageID,
+                    control: control,
+                    state: state
+                ), let fingerprint = liveTileDisplayFingerprint(
+                    of: presentation.bitmap,
+                    sourceKind: presentation.sourceKind
+                ) {
+                    images.append(LCDArtworkUpload(
+                        key: key,
+                        bitmap: presentation.bitmap,
+                        sourceKind: presentation.sourceKind
+                    ))
                     liveTileSlots[slot] = fingerprint
                     continue
                 }
@@ -1012,10 +1118,21 @@ final class AppModel: ObservableObject {
             let control = profile.control(id, pageID: pageID)
             guard let sourceKey = liveTileSourceKey(for: control) else { continue }
             let state = liveTileStates[sourceKey] ?? .unavailable
-            guard let bitmap = liveTileArtwork(state, control: control),
-                  let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) else { continue }
+            guard let presentation = liveTilePresentation(
+                for: key,
+                pageID: pageID,
+                control: control,
+                state: state
+            ), let fingerprint = liveTileDisplayFingerprint(
+                of: presentation.bitmap,
+                sourceKind: presentation.sourceKind
+            ) else { continue }
             guard displayedLiveTileArtwork[slot] != fingerprint else { continue }
-            if device.uploadArtwork(bitmap, to: key, sourceKind: .liveTile, completion: { [weak self] succeeded in
+            if device.uploadArtwork(
+                presentation.bitmap,
+                to: key,
+                sourceKind: presentation.sourceKind,
+                completion: { [weak self] succeeded in
                 guard let self, self.profile.id == profileID, self.profile.activePageID == pageID else { return }
                 if !succeeded { self.displayedLiveTileArtwork.removeValue(forKey: slot) }
             }) {
@@ -1166,11 +1283,24 @@ final class AppModel: ObservableObject {
 
         let control = profile.control(slot.keyID, pageID: slot.pageID)
         if let sourceKey = liveTileSourceKey(for: control),
-           let bitmap = liveTileArtwork(liveTileStates[sourceKey] ?? .unavailable, control: control),
-           let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) {
+           let presentation = liveTilePresentation(
+               for: key,
+               pageID: slot.pageID,
+               control: control,
+               state: liveTileStates[sourceKey] ?? .unavailable
+           ),
+           let fingerprint = liveTileDisplayFingerprint(
+               of: presentation.bitmap,
+               sourceKind: presentation.sourceKind
+           ) {
             displayedRadarFrames.removeValue(forKey: slot)
             displayedLiveTileArtwork[slot] = fingerprint
-            _ = device.uploadArtwork(bitmap, to: key, sourceKind: .liveTile, updatesStatus: false)
+            _ = device.uploadArtwork(
+                presentation.bitmap,
+                to: key,
+                sourceKind: presentation.sourceKind,
+                updatesStatus: false
+            )
             deferredSystemVolumeFeedbackRestore = nil
             return
         }
@@ -1248,6 +1378,7 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshLiveTilePreview(for key: LiveTileSourceKey) {
+        if key == .spotifyNowPlaying { return }
         let state = liveTileStates[key] ?? .unavailable
         let bitmap: NSBitmapImageRep?
         if key == .systemStats {
@@ -1271,6 +1402,9 @@ final class AppModel: ObservableObject {
     }
 
     private func liveTileArtwork(_ state: LiveTileState, control: ControlProfile) -> NSBitmapImageRep? {
+        if control.display == .spotifyNowPlaying {
+            return SpotifyNowPlayingArtworkRenderer.render(state.payload?.spotify)
+        }
         if control.display == .systemStats {
             return systemStatsRenderer.render(state, configuration: control.systemStats)
         }
@@ -1278,6 +1412,35 @@ final class AppModel: ObservableObject {
             return networkLiveTileRenderer.render(state)
         }
         return liveTileRenderer.render(state)
+    }
+
+    private func liveTilePresentation(
+        for key: Int,
+        pageID: String,
+        control: ControlProfile,
+        state: LiveTileState
+    ) -> (bitmap: NSBitmapImageRep, sourceKind: LCDArtworkSourceKind)? {
+        if let bitmap = liveTileArtwork(state, control: control) {
+            return (bitmap, .liveTile)
+        }
+        guard control.display == .spotifyNowPlaying,
+              let fallback = baseArtwork(for: key, pageID: pageID) else { return nil }
+        return (fallback, .configured)
+    }
+
+    private func liveTileDisplayFingerprint(
+        of bitmap: NSBitmapImageRep,
+        sourceKind: LCDArtworkSourceKind
+    ) -> Data? {
+        guard let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) else { return nil }
+        let pipelineTag: UInt8
+        switch sourceKind {
+        case .configured: pipelineTag = 0
+        case .liveTile: pipelineTag = 1
+        case .agentRadar: pipelineTag = 2
+        case .systemVolumeFeedback: pipelineTag = 3
+        }
+        return Data([pipelineTag]) + fingerprint
     }
 
     private func makeSystemStatsPreview(state: LiveTileState, configuration: SystemStatsConfiguration) -> NSImage? {

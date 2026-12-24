@@ -18,6 +18,7 @@ swiftc \
   -framework AppKit \
   -framework SwiftUI \
   -framework CoreGraphics \
+  -framework ImageIO \
   -framework CoreAudio \
   -framework Network \
   -framework IOKit \

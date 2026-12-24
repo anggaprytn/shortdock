@@ -125,6 +125,10 @@ struct Stage2Checks {
         testWorkspaceNavigationMigration()
         testWorkspaceNavigationCommandMappings()
         testSpotifyPlaybackScripts()
+        testSpotifyNowPlayingArtwork()
+        if ProcessInfo.processInfo.environment["SHORTDOCK_SPOTIFY_LIVE_VALIDATION"] == "1" {
+            testSpotifyLiveProviderAndOutputFrames()
+        }
         testSystemVolumeControlMath()
         testSystemVolumeFeedback()
         testPageTransitionSafety()
@@ -585,6 +589,211 @@ struct Stage2Checks {
               ? "Spotify AppleScript syntax checks: \(compiledScripts)/3 compiled without playback events"
               : "Spotify AppleScript syntax compilation skipped; Spotify is not installed")
         expect(MacroRunner.spotifyScriptSource(for: .volumeUp) == nil, "volume actions never construct AppleScript or native media events")
+        expect(LiveTileSourceKey.spotifyNowPlaying.interval == 2.5, "Spotify Now Playing polls every 2.5 seconds")
+        let metadataScript = NSAppleScript(source: SpotifyNowPlayingProvider.metadataAppleScriptSource)
+        var metadataCompileError: NSDictionary?
+        expect(metadataScript?.compileAndReturnError(&metadataCompileError) == true, "Spotify playback metadata AppleScript compiles without sending an event")
+        for property in ["player state", "current track", "id of currentTrack", "name of currentTrack", "artist of currentTrack", "album of currentTrack", "artwork url of currentTrack"] {
+            expect(SpotifyNowPlayingProvider.metadataAppleScriptSource.contains(property), "Spotify metadata query includes \(property)")
+        }
+        expect(SpotifyNowPlayingDataSource().executionKey == "spotify-now-playing", "Spotify tiles share one serialized provider execution key")
+        expect(DisplayKind.allCases.contains(.spotifyNowPlaying), "Spotify Now Playing appears in the unified Display selector")
+        let independentConfiguration = ControlProfile(
+            id: "key1",
+            action: .systemMediaKey,
+            systemMediaKey: .nextTrack,
+            display: .spotifyNowPlaying
+        )
+        let decodedConfiguration = try? JSONDecoder().decode(ControlProfile.self, from: JSONEncoder().encode(independentConfiguration))
+        expect(decodedConfiguration?.action == .systemMediaKey && decodedConfiguration?.systemMediaKey == .nextTrack && decodedConfiguration?.display == .spotifyNowPlaying, "Spotify display and playback action save independently")
+    }
+
+    @MainActor
+    private static func testSpotifyNowPlayingArtwork() {
+        guard let source = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 64,
+            pixelsHigh: 64,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let graphics = NSGraphicsContext(bitmapImageRep: source) else {
+            expect(false, "create a native album artwork fixture")
+            return
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphics
+        graphics.cgContext.setFillColor(NSColor(calibratedRed: 0.14, green: 0.47, blue: 0.76, alpha: 1).cgColor)
+        graphics.cgContext.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let imageData = source.representation(using: .png, properties: [:]) else {
+            expect(false, "encode native album artwork fixture")
+            return
+        }
+
+        let playing = SpotifyNowPlayingSnapshot(
+            state: .playing,
+            trackID: "spotify:track:fixture",
+            title: "Fixture track",
+            artist: "Fixture artist",
+            album: "Fixture album",
+            artworkURL: "fixture://album/playing",
+            artworkData: imageData
+        )
+        let paused = SpotifyNowPlayingSnapshot(
+            state: .paused,
+            trackID: playing.trackID,
+            title: playing.title,
+            artist: playing.artist,
+            album: playing.album,
+            artworkURL: "fixture://album/paused",
+            artworkData: imageData
+        )
+        guard let playingBitmap = SpotifyNowPlayingArtworkRenderer.render(playing),
+              let pausedBitmap = SpotifyNowPlayingArtworkRenderer.render(paused),
+              let fallbackBitmap = KeyArtRenderer.makeBitmap(title: "MUSIC", iconURL: nil),
+              playingBitmap.pixelsWide == 64,
+              playingBitmap.pixelsHigh == 64,
+              pausedBitmap.pixelsWide == 64,
+              pausedBitmap.pixelsHigh == 64,
+              let playingFingerprint = UniversalLiveTileRenderer.fingerprint(of: playingBitmap),
+              let pausedFingerprint = UniversalLiveTileRenderer.fingerprint(of: pausedBitmap),
+              let fallbackFingerprint = UniversalLiveTileRenderer.fingerprint(of: fallbackBitmap) else {
+            expect(false, "render playing, paused, and configured fallback artwork at 64 × 64")
+            return
+        }
+        expect(SpotifyNowPlayingArtworkRenderer.isValidArtworkData(imageData), "bounded Image I/O validation accepts a normal cover image")
+        expect(playingFingerprint != pausedFingerprint, "pause indicator changes only the paused artwork frame")
+        expect(playingFingerprint != fallbackFingerprint && pausedFingerprint != fallbackFingerprint, "static fallback remains distinct from album artwork")
+        expect(SpotifyNowPlayingArtworkRenderer.render(.status(.stopped)) == nil, "stopped playback selects the configured static fallback")
+        if let preserved = playingBitmap.colorAt(x: 12, y: 12)?.usingColorSpace(.deviceRGB) {
+            expect(abs(preserved.redComponent - 0.14) < 0.08 && abs(preserved.greenComponent - 0.47) < 0.08 && abs(preserved.blueComponent - 0.76) < 0.08, "playing artwork preserves its album color")
+        } else {
+            expect(false, "read a rendered album artwork pixel")
+        }
+
+        if let outputDirectory = ProcessInfo.processInfo.environment["SHORTDOCK_SPOTIFY_ARTWORK_OUTPUT"] {
+            let outputURL = URL(fileURLWithPath: outputDirectory, isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
+                for (name, bitmap) in [("spotify-fixture-playing", playingBitmap), ("spotify-fixture-paused", pausedBitmap), ("spotify-fixture-fallback", fallbackBitmap)] {
+                    guard let png = bitmap.representation(using: .png, properties: [:]) else { continue }
+                    try png.write(to: outputURL.appendingPathComponent("\(name).png"), options: .atomic)
+                }
+            } catch {
+                expect(false, "write Spotify LCD review artwork: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    @MainActor
+    private static func testSpotifyLiveProviderAndOutputFrames() {
+        guard NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == "com.spotify.client" }) else {
+            print("Spotify live provider validation skipped; Spotify is not running and was not launched")
+            return
+        }
+        let provider = SpotifyNowPlayingProvider()
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let cpuStartedAt = processCPUTime()
+        var latest = SpotifyNowPlayingSnapshot.status(.unavailable)
+        for pollIndex in 0..<3 {
+            latest = provider.poll(cancellation: LiveTileCancellationToken())
+            if pollIndex < 2 { Thread.sleep(forTimeInterval: SpotifyNowPlayingProvider.refreshInterval) }
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+        let cpuMilliseconds = (processCPUTime() - cpuStartedAt) * 1_000
+        let diagnostics = provider.diagnostics()
+        expect(latest.state == .playing || latest.state == .paused, "live Spotify provider reads current playback state")
+        expect(latest.trackID?.hasPrefix("spotify:track:") == true, "live Spotify provider reads a track ID")
+        expect(latest.title?.isEmpty == false && latest.artist?.isEmpty == false && latest.album?.isEmpty == false, "live Spotify provider reads title, artist, and album")
+        expect(latest.artworkURL?.hasPrefix("https://") == true && latest.artworkData?.isEmpty == false, "live Spotify provider fetches the current album cover")
+        expect(diagnostics.artworkDownloadAttempts <= 1, "unchanged track identity does not redownload its cover during three polls")
+        expect(diagnostics.cachedArtworkEntries <= 16 && diagnostics.cachedArtworkBytes <= 8 * 1_024 * 1_024, "Spotify artwork memory stays within its local cache bound")
+
+        let playingSnapshot = SpotifyNowPlayingSnapshot(
+            state: .playing,
+            trackID: latest.trackID,
+            title: latest.title,
+            artist: latest.artist,
+            album: latest.album,
+            artworkURL: latest.artworkURL,
+            artworkData: latest.artworkData
+        )
+        if let playingBitmap = SpotifyNowPlayingArtworkRenderer.render(playingSnapshot),
+           let playingJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: playingBitmap, sourceKind: .liveTile) {
+            let pausedSnapshot = SpotifyNowPlayingSnapshot(
+                state: .paused,
+                trackID: latest.trackID,
+                title: latest.title,
+                artist: latest.artist,
+                album: latest.album,
+                artworkURL: latest.artworkURL,
+                artworkData: latest.artworkData
+            )
+            let pausedBitmap = SpotifyNowPlayingArtworkRenderer.render(pausedSnapshot)
+            let store = ProfileStore()
+            let selectedName = UserDefaults.standard.string(forKey: "ShortDock.selectedProfileName")
+            var profile: PadProfile?
+            if let selectedName, let loaded = try? store.load(named: selectedName) {
+                profile = loaded.profile
+            }
+            if profile == nil,
+               let names = try? store.names(),
+               let name = names.first,
+               let loaded = try? store.load(named: name) {
+                profile = loaded.profile
+            }
+            let activePageID = profile?.activePageID ?? "page1"
+            let fallbackControl = profile?.control("key1", pageID: activePageID)
+            let fallbackURL = profile.flatMap { selectedProfile in
+                store.iconURL(profileName: selectedProfile.name, pageID: activePageID, filename: fallbackControl?.iconFilename)
+            }
+            let fallbackTitle = fallbackControl?.title ?? "Fallback"
+            let fallbackBitmap = KeyArtRenderer.makeBitmap(
+                title: fallbackTitle.isEmpty ? "Fallback" : fallbackTitle,
+                iconURL: fallbackURL
+            )
+
+            if let outputDirectory = ProcessInfo.processInfo.environment["SHORTDOCK_SPOTIFY_ARTWORK_OUTPUT"] {
+                let outputURL = URL(fileURLWithPath: outputDirectory, isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
+                    let frames: [(String, NSBitmapImageRep?)] = [
+                        ("spotify-live-playing", playingBitmap),
+                        ("spotify-live-paused", pausedBitmap),
+                        ("spotify-live-fallback", fallbackBitmap),
+                    ]
+                    for (name, candidate) in frames {
+                        guard let bitmap = candidate,
+                              let png = bitmap.representation(using: .png, properties: [:]) else { continue }
+                        try png.write(to: outputURL.appendingPathComponent("\(name).png"), options: .atomic)
+                    }
+                } catch {
+                    expect(false, "write live Spotify LCD review artwork: \(error.localizedDescription)")
+                }
+            }
+
+            let pausedJPEG = pausedBitmap.flatMap { LCDArtworkPipeline.makeDeviceJPEG(from: $0, sourceKind: .liveTile) }
+            let fallbackJPEG = fallbackBitmap.flatMap { LCDArtworkPipeline.makeDeviceJPEG(from: $0, sourceKind: .configured) }
+            var changedFrames = 0
+            var previousFrame: Data?
+            for frame in [playingJPEG, playingJPEG, playingJPEG, pausedJPEG, pausedJPEG, fallbackJPEG, fallbackJPEG].compactMap({ $0 }) {
+                if frame != previousFrame { changedFrames += 1 }
+                previousFrame = frame
+            }
+            expect(changedFrames == 3, "stable Spotify polls deduplicate LCD output to playing, paused, and fallback transitions")
+            print("Spotify output-frame review: \(changedFrames) serialized LCD updates / 7 stable and transition frames")
+        } else {
+            expect(false, "render the live Spotify cover and feed it through the N3 JPEG pipeline")
+        }
+
+        print(String(format: "Spotify 3-poll review: %.2f ms mean provider time (%.2f ms max) · %.2f ms process CPU · %d artwork request(s) · %d cache hit(s) · %d cached bytes · %.1f MB peak RSS", diagnostics.totalPollMilliseconds / 3, diagnostics.maximumPollMilliseconds, cpuMilliseconds, diagnostics.artworkDownloadAttempts, diagnostics.artworkCacheHits, diagnostics.cachedArtworkBytes, peakResidentSetMegabytes()))
+        print(String(format: "Spotify 3-poll cadence review: %.2f seconds total at %.1f-second intervals", elapsed, SpotifyNowPlayingProvider.refreshInterval))
+        print("Spotify live metadata verified: \(latest.state.rawValue) · \(latest.title ?? "(no title)") · \(latest.artist ?? "(no artist)") · \(latest.album ?? "(no album)") · \(latest.artworkURL ?? "(no artwork URL)")")
     }
 
     @MainActor
@@ -1210,6 +1419,12 @@ struct Stage2Checks {
         guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
         return TimeInterval(usage.ru_utime.tv_sec) + TimeInterval(usage.ru_utime.tv_usec) / 1_000_000
             + TimeInterval(usage.ru_stime.tv_sec) + TimeInterval(usage.ru_stime.tv_usec) / 1_000_000
+    }
+
+    private static func peakResidentSetMegabytes() -> Double {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        return Double(usage.ru_maxrss) / 1_048_576
     }
 
     private static func pixelXBounds(

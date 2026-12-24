@@ -76,6 +76,7 @@ enum RotaryPreset: String, Codable, CaseIterable, Identifiable {
 
 enum DisplayKind: String, Codable, CaseIterable, Identifiable {
     case staticArtwork
+    case spotifyNowPlaying
     case agentRadar
     case tokensToday
     case systemStats
@@ -87,6 +88,7 @@ enum DisplayKind: String, Codable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .staticArtwork: return "Static artwork"
+        case .spotifyNowPlaying: return "Spotify Now Playing"
         case .agentRadar: return "Agent Radar"
         case .tokensToday: return "Tokens Today"
         case .systemStats: return "System Stats"

@@ -13,6 +13,7 @@ swiftc \
   -framework AppKit \
   -framework Combine \
   -framework CoreGraphics \
+  -framework ImageIO \
   -framework CoreAudio \
   -framework Network \
   -framework ApplicationServices \
@@ -27,6 +28,7 @@ swiftc \
   "$ROOT_DIR/Sources/NetworkLiveTile.swift" \
   "$ROOT_DIR/Sources/HIDInputParser.swift" \
   "$ROOT_DIR/Sources/SystemVolumeFeedback.swift" \
+  "$ROOT_DIR/Sources/SpotifyNowPlaying.swift" \
   "$ROOT_DIR/Sources/InputPermissionStatus.swift" \
   "$ROOT_DIR/Sources/KeyArtRenderer.swift" \
   "$ROOT_DIR/Sources/ShellCommandRunner.swift" \

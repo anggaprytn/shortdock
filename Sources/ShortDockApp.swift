@@ -633,6 +633,8 @@ struct MainView: View {
             switch selected.display {
             case .staticArtwork:
                 staticArtworkEditor
+            case .spotifyNowPlaying:
+                spotifyNowPlayingDisplayEditor
             case .agentRadar:
                 agentRadarDisplayEditor
             case .tokensToday:
@@ -644,6 +646,74 @@ struct MainView: View {
             case .customLiveTile:
                 customLiveTileEditor
             }
+        }
+    }
+
+    private var spotifyNowPlayingDisplayEditor: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 10) {
+                if let image = model.liveTilePreview(for: selected) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 62, height: 62)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .accessibilityLabel("Spotify album artwork preview")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    if let snapshot = model.spotifyNowPlayingSnapshot,
+                       snapshot.state == .playing || snapshot.state == .paused {
+                        Text(snapshot.title ?? "Unknown track")
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let artist = snapshot.artist, !artist.isEmpty {
+                            Text(artist)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        } else {
+                            Text("Unknown artist")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let album = snapshot.album, !album.isEmpty {
+                            Text(album)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(model.spotifyNowPlayingSourceSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Divider()
+            Text("Static artwork fallback")
+                .font(.callout.weight(.medium))
+            HStack(alignment: .top, spacing: 12) {
+                ConfiguredLCDArtworkPreview(
+                    image: configuredIconImage,
+                    title: selected.title,
+                    isEmpty: selected.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && configuredIconImage == nil
+                )
+                .frame(width: 62, height: 62)
+                .accessibilityLabel("Static Spotify fallback artwork")
+
+                Button("Choose image…") {
+                    pendingArtworkSlot = model.artworkSlot(for: model.selectedControlID)
+                    showingIconImporter = pendingArtworkSlot != nil
+                }
+                .buttonStyle(.bordered)
+                Spacer(minLength: 0)
+            }
+            Text("The LCD shows album art while Spotify plays, keeps it while paused, and returns to this artwork when playback stops or art is unavailable.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
