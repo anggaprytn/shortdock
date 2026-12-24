@@ -4,16 +4,16 @@
 
 The provider uses native `URLSession` GET requests against the configured HTTPS origin:
 
-- `GET /api/v1/resources` to discover accessible applications from the resource `uuid` and `type` fields.
-- `GET /api/v1/deployments` to get currently running deployments.
-- `GET /api/v1/deployments/applications/{uuid}?skip=0&take=25` to find deployments that started and finished between polls.
-- `GET /api/v1/deployments/{deployment_uuid}` when a previously active deployment is absent from both the active list and recent application history.
+- `GET /api/v1/deployments` on the configured active polling interval (10 seconds by default) to find running deployments.
+- `GET /api/v1/resources` every five minutes to discover accessible applications from the resource `uuid` and `type` fields.
+- `GET /api/v1/deployments/applications/{uuid}?skip={offset}&take=25` every five minutes for historical reconciliation.
+- Up to four `GET /api/v1/deployments/{deployment_uuid}` requests during an active poll when tracked deployments are no longer in the global active list.
 
-Application UUID discovery is refreshed every 60 seconds and reused between polls. The global active-deployment list and each discovered application's first 25 history entries are still checked on every configured poll. A stale application UUID that returns `404` triggers a discovery refresh and one retry in the same poll. Requests within a poll remain bounded to four concurrent application-history requests.
+The three schedules are independent and share the connection lifecycle. There is at most one active-list, one discovery, and one history request in flight per connection. History pages are fetched one at a time with a 100 ms gap between requests. If discovery changes the application set, history reconciliation restarts with that set so a newly discovered application's history is not delayed until the next five-minute boundary. Disconnection cancels all three schedules; reconnect performs an immediate active poll and discovery, then resumes history reconciliation.
 
 Coolify requires `Authorization: Bearer <token>`. Use a token with `read` permission and the narrowest project, environment, or resource access that covers the applications to monitor. On self-hosted Coolify, API access must be enabled and the app's source address must satisfy the instance IP allowlist when configured. The provider never sends deployment, cancellation, restart, write, or delete requests.
 
-The app decodes only deployment UUID, application ID, status, creation time, and resource UUID/type. It does not call log endpoints or request `read:sensitive` access. Coolify's deployment list and history response schemas include fields such as `logs`, configuration snapshots, and diffs; the API documents no field projection for these endpoints. The HTTP client receives and buffers the whole JSON response before decoding the small DTO, so unused fields still consume network bandwidth and temporary memory. With a read-only token, sensitive values are redacted by Coolify. A token with broader permissions could cause those extra fields to be present in the HTTP response even though ShortDock ignores them. This is an API limitation, so use a dedicated `read`-only token.
+The app decodes only deployment UUID, application ID, status, creation time, and resource UUID/type. It does not call log endpoints or request `read:sensitive` access. Coolify's deployment list and history response schemas include fields such as `logs`, configuration snapshots, and diffs; the API documents no field projection for these endpoints. The HTTP client buffers the complete JSON response before decoding the small DTO, so unused fields still consume network bandwidth and temporary memory. With a read-only token, sensitive values are redacted by Coolify. A token with broader permissions could cause those extra fields to be present in the response even though ShortDock ignores them. Use a dedicated read-only token.
 
 Official references: [API authorization](https://coolify.io/docs/api/authorization), [API permissions](https://coolify.io/docs/api/permissions), [resources list](https://coolify.io/docs/api/endpoints/resources/list-resources), [active deployments](https://coolify.io/docs/api/endpoints/deployments/list-deployments), [application deployment history](https://coolify.io/docs/api/endpoints/deployments/list-deployments-by-app-uuid), [deployment lookup](https://coolify.io/docs/api/endpoints/deployments/get-deployment-by-uuid), and [deployment lifecycle overview](https://coolify.io/docs/applications/deployments/overview).
 
@@ -30,29 +30,33 @@ Known API status values map as follows:
 | `cancelled-by-user` | cancelled terminal state |
 | Any other value | unknown |
 
-The API exposes status as a string. The client does not infer success from disappearance or map an unrecognized value to success. If an active deployment disappears from both lists, the provider reads its deployment record. A `404` becomes an unknown state and remains visible for investigation.
+The API exposes status as a string. The client does not infer success from disappearance or map an unrecognized value to success. When a tracked active deployment disappears from the global active list, ShortDock fetches that deployment record during the active poll. A `404` becomes an unknown state with terminal confirmation still pending, so ShortDock retries it on later active polls. A returned terminal status is recorded explicitly.
 
-On the first successful poll, the provider establishes a baseline and marks historical failures as already acknowledged. Later active-to-terminal transitions are deduplicated by deployment UUID. History records with a creation time after the baseline can reveal fast deployments that begin and finish within one polling interval.
+On the first successful observation, the provider establishes a baseline and marks historical failures as already acknowledged. Later active-to-terminal transitions are deduplicated by deployment UUID. Historical records with a creation time after the baseline can reveal fast deployments that start and finish between active polls. Repeated active and historical records update the same persisted deployment entry.
 
-The documented history endpoint accepts `skip` and `take`, but the current API docs do not promise record ordering or retention. ShortDock reads the first 25 records per accessible application on each poll. A deployment can be missed if it falls outside that page before the next poll, if history is pruned, or if Coolify omits a creation time for an unobserved terminal deployment. The active-list endpoint plus UUID lookup protects deployments already seen as active, but it cannot recover events that are absent from all documented history responses. These are API limits, not silently substituted success heuristics.
+The history endpoint accepts `skip` and `take`. ShortDock requests further pages while a page is full and uses `count` as an additional indication that records remain. A full page is followed by another request even if `count` appears to equal 25, so a final short or empty page confirms the boundary. Each reconciliation is capped at 200 history GETs. If the budget is reached, applications with unfinished pages are marked incomplete and the connection is shown stale; that pass is not presented as complete. A `404` for a cached application is also marked incomplete and reconsidered after application discovery.
 
-The 60-second discovery cache means a newly added application may take up to 60 seconds to enter per-application history polling. A fast deployment on that application can still be found by the first history request after discovery if it remains in the endpoint's first 25 records. It can be missed if it falls outside that page or history has been pruned before discovery refresh and it did not overlap a global active-list poll. Deployments still running at any active-list poll are observed globally. The configured 10-second poll cadence already leaves a short interval in which a fast deployment could start and finish; the longer discovery interval extends that risk only for newly added applications.
+Coolify does not document stable ordering or retention for history results. Offset pages may shift if deployments are inserted while a scan is running. A 200-request pass that cannot reach the end is explicitly incomplete, but the next pass starts at offset zero; records deeper than the budget may remain undiscovered. Pruned records and terminal records without useful creation times can also prevent notification classification. An unrecognized status remains unknown. These conditions are not treated as success.
 
-At the default 10-second polling interval, a successful poll with `N` known applications uses `2 + N` GETs on discovery refresh and `1 + N` GETs on cached polls. Each previously active deployment missing from both the active list and history adds one explicit detail lookup. Without extra detail lookups, expected daily requests are:
+Short-lived deployments can be missed by active polling when they start and finish between two global active-list requests. Historical reconciliation is intended to find them later. Existing applications are reconciled on a five-minute cycle. A newly added application is discovered within up to five minutes and included in a history pass immediately after discovery. That leaves up to about five minutes of discovery delay plus the time needed for the history scan. The configured active interval limits detection latency for deployments that remain active through a poll.
 
-| Applications | Before cache | With 60-second discovery cache |
+At the default 10-second active interval, the estimates below assume each application fits in one history page (fewer than 25 rows), no terminal detail lookups, and uninterrupted schedules:
+
+| Applications | Previous audit: discovery every 60 seconds, history each active poll | Independent five-minute history |
 | ---: | ---: | ---: |
-| 1 | 25,920 | 18,720 |
-| 10 | 103,680 | 96,480 |
-| 25 | 233,280 | 226,080 |
-| 50 | 449,280 | 442,080 |
+| 1 | 18,720 | 9,216 |
+| 10 | 96,480 | 11,808 |
+| 25 | 226,080 | 16,128 |
+| 50 | 442,080 | 23,328 |
 
-These are calculated from 8,640 polls/day and 1,440 discovery refreshes/day. They are fixture-verified request counts, not production traffic observations. On an outage, the first retry waits the configured interval, then the interval doubles up to five minutes. A successful reconnect starts polling immediately and reuses the in-memory discovery cache until its 60-second expiry.
+The optimized estimate is `8,640 active GETs + 288 discovery GETs + 288 × application count` per day. If each application needs two history pages per reconciliation, 50 applications use about 37,728 GETs/day. The 200-history-request budget gives a ceiling of 66,528 GETs/day before terminal detail lookups. Each active poll also caps terminal lookups at four and rotates through pending deployments, limiting extra terminal traffic to 34,560 detail GETs/day while allowing a large pending set to progress over successive cycles. An active deployment that remains listed adds no per-application active request. A `404` remains unknown and is retried at the active cadence.
+
+The request estimates are based on fixture counts and schedule arithmetic, not production traffic. Coolify exposes no documented history-ordering or retention guarantee. The endpoint also includes logs and configuration data that ShortDock ignores, and it offers no documented field projection; those unused bytes still cross the network.
 
 ## Runtime and storage
 
-One connection monitor and one asynchronous polling loop are shared by every key and page using the same connection ID. Requests within a poll are bounded to four concurrent application-history requests, use finite timeouts, and do not block HID input. Polling stops while the physical device is disconnected and starts a fresh poll after reconnect. Failures use exponential backoff capped at five minutes.
+One monitor is shared by every key and page using the same connection ID. Its three asynchronous schedules are independent of physical input handling, and each loop is single-flight. The combined per-connection in-flight request bound is three; history requests are serialized and spaced by 100 ms. Requests use an eight-second request timeout and a 15-second resource timeout. Failures use exponential backoff capped at five minutes. HTTP 429 responses parse `Retry-After` and establish a shared connection cooldown; if the header is absent, ShortDock waits 60 seconds.
 
-Connection configuration is stored in `Connections.json`; API tokens are stored in macOS Keychain. Deployment IDs, lifecycle state, unacknowledged failures, baseline time, and last successful synchronization are persisted separately in `CoolifyDeployments.json`. Portable backups and pre-import recovery snapshots include this non-secret deployment state as well as connection settings, but never credentials. A restored connection without its Keychain item asks for the token again.
+Polling stops while the physical device is disconnected. Reconnection starts active polling and discovery immediately; history follows as soon as application IDs are available. Deployment IDs, lifecycle state, unacknowledged failures, baseline time, and last successful synchronization are persisted in `CoolifyDeployments.json`. Portable backups and pre-import recovery snapshots include this non-secret deployment state and connection configuration, but never credentials. Tokens stay in macOS Keychain.
 
 The LCD renderer returns no replacement bitmap for confirmed idle, so ShortDock keeps the key's original configured artwork. Other states render at 64 × 64 on a pure black background. Unacknowledged failures take precedence over active deployments, recent success, and transient Spotify or system-volume overlays.

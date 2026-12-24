@@ -96,6 +96,7 @@ enum ExternalConnectionError: Error, LocalizedError, Equatable {
     case invalidResponse
     case responseTooLarge
     case httpStatus(Int)
+    case rateLimited(retryAfter: TimeInterval?)
     case transportUnavailable
 
     var errorDescription: String? {
@@ -120,6 +121,8 @@ enum ExternalConnectionError: Error, LocalizedError, Equatable {
             case 429: return "Coolify rate limited the request. Polling will back off automatically."
             default: return "Coolify returned HTTP \(status)."
             }
+        case .rateLimited:
+            return "Coolify rate limited the request. Polling will wait before retrying."
         case .transportUnavailable:
             return "Coolify could not be reached. The last confirmed state is retained."
         }
@@ -229,6 +232,14 @@ struct ExternalHTTPResponse: Sendable {
     let data: Data
     let statusCode: Int
     let finalURL: URL?
+    let retryAfter: String?
+
+    init(data: Data, statusCode: Int, finalURL: URL?, retryAfter: String? = nil) {
+        self.data = data
+        self.statusCode = statusCode
+        self.finalURL = finalURL
+        self.retryAfter = retryAfter
+    }
 }
 
 protocol ExternalRequestTransport: Sendable {
@@ -267,7 +278,12 @@ final class URLSessionExternalRequestTransport: ExternalRequestTransport, @unche
         do {
             let (data, response) = try await session.data(for: request)
             guard let response = response as? HTTPURLResponse else { throw ExternalConnectionError.invalidResponse }
-            return ExternalHTTPResponse(data: data, statusCode: response.statusCode, finalURL: response.url)
+            return ExternalHTTPResponse(
+                data: data,
+                statusCode: response.statusCode,
+                finalURL: response.url,
+                retryAfter: response.value(forHTTPHeaderField: "Retry-After")
+            )
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
@@ -321,6 +337,9 @@ struct AuthenticatedExternalRequestClient: Sendable {
         guard let finalURL = response.finalURL, Self.sameOrigin(finalURL, origin) else {
             throw ExternalConnectionError.invalidResponse
         }
+        guard response.statusCode != 429 else {
+            throw ExternalConnectionError.rateLimited(retryAfter: Self.retryDelay(response.retryAfter))
+        }
         guard (200..<300).contains(response.statusCode) else {
             throw ExternalConnectionError.httpStatus(response.statusCode)
         }
@@ -334,6 +353,21 @@ struct AuthenticatedExternalRequestClient: Sendable {
         lhs.scheme?.lowercased() == rhs.scheme?.lowercased()
             && lhs.host?.lowercased() == rhs.host?.lowercased()
             && lhs.port == rhs.port
+    }
+
+    private static func retryDelay(_ value: String?, now: Date = Date()) -> TimeInterval? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        if let seconds = TimeInterval(value), seconds.isFinite {
+            return max(0, seconds)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
+        guard let retryDate = formatter.date(from: value) else { return nil }
+        return max(0, retryDate.timeIntervalSince(now))
     }
 }
 

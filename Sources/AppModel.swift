@@ -1833,7 +1833,8 @@ final class AppModel: ObservableObject {
                         message: "Saved deployment state could not be read",
                         lastPollMilliseconds: nil,
                         pollCount: 0,
-                        requestCount: 0
+                        requestCount: 0,
+                        historyCoverageIncompleteApplicationCount: 0
                     )
                     continue
                 }

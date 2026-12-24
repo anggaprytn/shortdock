@@ -23,6 +23,7 @@ private struct FixtureExternalResponse {
     let data: Data
     let statusCode: Int
     let redirectURL: URL?
+    let retryAfter: String?
 }
 
 private final class FixtureExternalRequestTransport: ExternalRequestTransport, @unchecked Sendable {
@@ -31,18 +32,32 @@ private final class FixtureExternalRequestTransport: ExternalRequestTransport, @
     private var storedRequests: [URLRequest] = []
     private var activeRequests = 0
     private var peakActiveRequests = 0
+    private var activeRequestsByPath: [String: Int] = [:]
+    private var peakRequestsByPath: [String: Int] = [:]
     private let delayNanoseconds: UInt64
 
     init(delayNanoseconds: UInt64 = 0) {
         self.delayNanoseconds = delayNanoseconds
     }
 
-    func set(_ path: String, json: String, statusCode: Int = 200, redirectURL: URL? = nil) {
+    func set(
+        _ path: String,
+        json: String,
+        statusCode: Int = 200,
+        redirectURL: URL? = nil,
+        query: [URLQueryItem] = [],
+        retryAfter: String? = nil
+    ) {
         lock.lock()
-        responses[path] = FixtureExternalResponse(
+        let queryString = URLComponents(url: URL(string: "https://fixture.invalid\(path)")!, resolvingAgainstBaseURL: false)
+        var keyedComponents = queryString!
+        keyedComponents.queryItems = query.isEmpty ? nil : query
+        let key = keyedComponents.path + (keyedComponents.percentEncodedQuery.map { "?\($0)" } ?? "")
+        responses[key] = FixtureExternalResponse(
             data: Data(json.utf8),
             statusCode: statusCode,
-            redirectURL: redirectURL
+            redirectURL: redirectURL,
+            retryAfter: retryAfter
         )
         lock.unlock()
     }
@@ -59,33 +74,45 @@ private final class FixtureExternalRequestTransport: ExternalRequestTransport, @
         return peakActiveRequests
     }
 
+    func maximumConcurrentRequests(forPath path: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peakRequestsByPath[path, default: 0]
+    }
+
     func execute(_ request: URLRequest) async throws -> ExternalHTTPResponse {
         let path = request.url?.path ?? ""
-        let configured = beginRequest(request, path: path)
+        let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedQuery }
+            .map { "?\($0)" } ?? ""
+        let configured = beginRequest(request, path: path, key: path + query)
         if delayNanoseconds > 0 {
             try? await Task.sleep(nanoseconds: delayNanoseconds)
         }
-        finishRequest()
+        finishRequest(path: path)
         return ExternalHTTPResponse(
             data: configured.data,
             statusCode: configured.statusCode,
-            finalURL: configured.redirectURL ?? request.url
+            finalURL: configured.redirectURL ?? request.url,
+            retryAfter: configured.retryAfter
         )
     }
 
-    private func beginRequest(_ request: URLRequest, path: String) -> FixtureExternalResponse {
+    private func beginRequest(_ request: URLRequest, path: String, key: String) -> FixtureExternalResponse {
         lock.lock()
         storedRequests.append(request)
         activeRequests += 1
         peakActiveRequests = max(peakActiveRequests, activeRequests)
-        let configured = responses[path] ?? FixtureExternalResponse(data: Data("[]".utf8), statusCode: 200, redirectURL: nil)
+        activeRequestsByPath[path, default: 0] += 1
+        peakRequestsByPath[path] = max(peakRequestsByPath[path, default: 0], activeRequestsByPath[path, default: 0])
+        let configured = responses[key] ?? responses[path] ?? FixtureExternalResponse(data: Data("[]".utf8), statusCode: 200, redirectURL: nil, retryAfter: nil)
         lock.unlock()
         return configured
     }
 
-    private func finishRequest() {
+    private func finishRequest(path: String) {
         lock.lock()
         activeRequests -= 1
+        activeRequestsByPath[path, default: 0] -= 1
         lock.unlock()
     }
 }
@@ -674,8 +701,8 @@ struct Stage2Checks {
         expect(ExternalPollingBackoff.delay(interval: 10, consecutiveFailures: 20) == 300, "Coolify retry backoff is capped at five minutes")
         let discoveryTime = Date(timeIntervalSince1970: 100)
         expect(CoolifyConnectionMonitor.shouldRefreshApplicationDiscovery(lastRefresh: nil, now: discoveryTime), "Coolify discovery refreshes on the first poll")
-        expect(!CoolifyConnectionMonitor.shouldRefreshApplicationDiscovery(lastRefresh: discoveryTime, now: discoveryTime.addingTimeInterval(59.9)), "Coolify discovery cache remains valid before its 60-second refresh")
-        expect(CoolifyConnectionMonitor.shouldRefreshApplicationDiscovery(lastRefresh: discoveryTime, now: discoveryTime.addingTimeInterval(60)), "Coolify discovery refreshes at the 60-second boundary")
+        expect(!CoolifyConnectionMonitor.shouldRefreshApplicationDiscovery(lastRefresh: discoveryTime, now: discoveryTime.addingTimeInterval(299.9)), "Coolify discovery cache remains valid before its five-minute refresh")
+        expect(CoolifyConnectionMonitor.shouldRefreshApplicationDiscovery(lastRefresh: discoveryTime, now: discoveryTime.addingTimeInterval(300)), "Coolify discovery refreshes at the five-minute boundary")
 
         var profile = PadProfile.starter(named: "Shared Coolify")
         var firstKey = profile.control("key1", pageID: "page1")
@@ -746,11 +773,13 @@ struct Stage2Checks {
         transport.set("/api/v1/deployments", json: "[]")
         transport.set("/api/v1/deployments/applications/app-1", json: historyFixtureString)
         do {
-            let observation = try await client.collect(token: "fixture-token", knownActiveDeployments: state.activeDeploymentsMissingFromNextSnapshot)
+            let discovery = try await client.discoverApplications(token: "fixture-token")
+            let active = try await client.pollActiveDeployments(token: "fixture-token", awaitingTerminalConfirmation: [])
+            let observation = try await client.reconcileHistory(applicationUUIDs: discovery.applicationUUIDs, token: "fixture-token")
             state.apply(observation.deployments, at: baselineTime.addingTimeInterval(10))
             let snapshot = state.snapshot(health: .fresh)
-            expect(observation.requestCount == 3, "Coolify fixture uses one resources request, one active request, and one application history request")
-            expect(observation.responseBytes == resourcesFixture.utf8.count + 2 + historyFixture.count, "Coolify fixture measures the full response bytes, including fields the decoder ignores")
+            expect(discovery.requestCount == 1 && active.requestCount == 1 && observation.requestCount == 1, "Coolify uses independent one-request discovery, active, and history fixture operations")
+            expect(discovery.responseBytes + active.responseBytes + observation.responseBytes == resourcesFixture.utf8.count + 2 + historyFixture.count, "Coolify fixture measures full responses, including ignored fields")
             expect(unusedFixtureBytes > 20_000, "Coolify fixture includes measurable unused logs and configuration snapshot payload")
             expect(snapshot.activeDeploymentCount == 0, "completed and cancelled deployments leave the active deployment count")
             expect(snapshot.unacknowledgedFailureCount == 1, "a fast failed deployment found in history becomes visible")
@@ -758,17 +787,12 @@ struct Stage2Checks {
             expect(snapshot.blocksNonessentialOverlays, "unacknowledged Coolify failure blocks Spotify and volume overlays on its key")
             expect(state.deployments["cancelled-1"]?.lifecycle == .cancelled, "cancelled deployments remain explicitly recorded")
             expect(state.recentSuccessUntil == baselineTime.addingTimeInterval(15), "verified successful completion is shown for five seconds")
-            state.apply(observation.deployments + observation.deployments, at: baselineTime.addingTimeInterval(11))
+            state.apply(observation.deployments + active.deployments + observation.deployments, at: baselineTime.addingTimeInterval(11))
             expect(state.snapshot(health: .fresh).unacknowledgedFailureCount == 1, "duplicate response records do not duplicate failure counts")
-            let cachedObservation = try await client.collect(
-                token: "fixture-token",
-                knownActiveDeployments: [],
-                cachedApplicationUUIDs: observation.applicationUUIDs
-            )
-            expect(!cachedObservation.didRefreshApplicationDiscovery && cachedObservation.requestCount == 2, "cached Coolify discovery removes exactly one GET while active and history checks continue")
-            expect(cachedObservation.responseBytes == 2 + historyFixture.count, "cached Coolify polling still measures active and history payloads")
-            expect(transport.requests.suffix(2).allSatisfy { $0.url?.path != "/api/v1/resources" }, "cached Coolify poll skips the resources endpoint")
-            print(String(format: "Coolify fixture payload: %d response bytes / 3 initial GETs, including %d unused log/config bytes; %d bytes / 2 cached GETs", observation.responseBytes, unusedFixtureBytes, cachedObservation.responseBytes))
+            let repeatedHistory = try await client.reconcileHistory(applicationUUIDs: discovery.applicationUUIDs, token: "fixture-token")
+            expect(repeatedHistory.requestCount == 1 && state.snapshot(health: .fresh).unacknowledgedFailureCount == 1, "historical and active polling deduplicate notification state by deployment ID")
+            let combinedBytes = discovery.responseBytes + active.responseBytes + observation.responseBytes
+            print(String(format: "Coolify one-app fixture payload: %d bytes across 3 independently scheduled GETs, including %d unused log/config bytes", combinedBytes, unusedFixtureBytes))
         } catch {
             expect(false, "deployment history fixture detects rapid terminal transitions: \(error)")
         }
@@ -783,33 +807,78 @@ struct Stage2Checks {
             for id in applicationIDs {
                 fixtureTransport.set("/api/v1/deployments/applications/\(id)", json: #"{"count":0,"deployments":[]}"#)
             }
-            let countClient = CoolifyDeploymentAPIClient(connection: connection, transport: fixtureTransport)
+            let countClient = CoolifyDeploymentAPIClient(connection: connection, transport: fixtureTransport, historyRequestSpacing: 0)
             do {
-                let initial = try await countClient.collect(token: "fixture-token", knownActiveDeployments: [])
-                let cached = try await countClient.collect(
-                    token: "fixture-token",
-                    knownActiveDeployments: [],
-                    cachedApplicationUUIDs: initial.applicationUUIDs
-                )
-                let cyclesPerDay = 86_400 / connection.pollingIntervalSeconds
-                let discoveryRefreshesPerDay = 86_400 / Int(CoolifyConnectionMonitor.applicationDiscoveryRefreshInterval)
-                let baselineDailyRequests = (applicationCount + 2) * cyclesPerDay
-                let cachedDailyRequests = (applicationCount + 1) * cyclesPerDay + discoveryRefreshesPerDay
-                expect(initial.requestCount == applicationCount + 2, "Coolify fixture measures initial 2 + application-count polling for \(applicationCount) applications")
-                expect(cached.requestCount == applicationCount + 1, "Coolify fixture measures cached 1 + application-count polling for \(applicationCount) applications")
-                expect(baselineDailyRequests == (applicationCount + 2) * 8_640, "Coolify baseline daily request estimate uses the configured 10-second cadence")
-                expect(cachedDailyRequests == (applicationCount + 1) * 8_640 + 1_440, "Coolify cached daily request estimate uses 60-second resource discovery")
-                print("Coolify \(applicationCount) apps: \(initial.requestCount) initial GETs → \(cached.requestCount) cached GETs / poll; \(baselineDailyRequests) → \(cachedDailyRequests) GETs / idle day")
+                let discovery = try await countClient.discoverApplications(token: "fixture-token")
+                let active = try await countClient.pollActiveDeployments(token: "fixture-token", awaitingTerminalConfirmation: [])
+                let history = try await countClient.reconcileHistory(applicationUUIDs: discovery.applicationUUIDs, token: "fixture-token")
+                let priorAuditDaily = (applicationCount + 1) * 8_640 + 1_440
+                let activeDaily = 86_400 / connection.pollingIntervalSeconds
+                let discoveryDaily = Int(86_400 / CoolifyConnectionMonitor.applicationDiscoveryRefreshInterval)
+                let historyDaily = applicationCount * Int(86_400 / CoolifyConnectionMonitor.historicalReconciliationInterval)
+                let optimizedDaily = activeDaily + discoveryDaily + historyDaily
+                expect(discovery.requestCount == 1 && active.requestCount == 1 && history.requestCount == applicationCount, "Coolify fixture measures one active GET and one history GET per application for \(applicationCount) apps")
+                expect(priorAuditDaily == (applicationCount + 1) * 8_640 + 1_440, "previous audit daily volume formula includes one history request per ten-second poll")
+                expect(optimizedDaily == 8_640 + 288 + applicationCount * 288, "optimized daily volume uses independent 10-second and five-minute schedules")
+                print("Coolify \(applicationCount) apps: prior \(priorAuditDaily) → optimized \(optimizedDaily) GETs/day idle; active fixture \(active.requestCount), history fixture \(history.requestCount)")
             } catch {
                 expect(false, "Coolify request-count fixture runs for \(applicationCount) apps: \(error)")
             }
         }
 
         do {
+            let paginatedTransport = FixtureExternalRequestTransport(delayNanoseconds: 1_000_000)
+            let firstPage = (0..<25).map { index in
+                ["deployment_uuid": "old-\(index)", "application_id": "10", "status": "finished", "created_at": "2023-11-14T22:13:20Z"]
+            }
+            let secondPage = (0..<5).map { index in
+                ["deployment_uuid": index == 0 ? "late-failure" : "tail-\(index)", "application_id": "10", "status": index == 0 ? "failed" : "finished", "created_at": "2023-11-14T22:13:30Z"]
+            }
+            let firstPageData = try JSONSerialization.data(withJSONObject: ["count": 30, "deployments": firstPage])
+            let secondPageData = try JSONSerialization.data(withJSONObject: ["count": 30, "deployments": secondPage])
+            paginatedTransport.set("/api/v1/deployments/applications/app-page", json: String(data: firstPageData, encoding: .utf8)!)
+            paginatedTransport.set(
+                "/api/v1/deployments/applications/app-page",
+                json: String(data: secondPageData, encoding: .utf8)!,
+                query: [URLQueryItem(name: "skip", value: "25"), URLQueryItem(name: "take", value: "25")]
+            )
+            let paginated = try await CoolifyDeploymentAPIClient(
+                connection: connection,
+                transport: paginatedTransport,
+                historyRequestSpacing: 0
+            ).reconcileHistory(applicationUUIDs: ["app-page"], token: "fixture-token")
+            expect(paginated.requestCount == 2, "history reconciliation follows skip/take pagination past the first 25 records")
+            expect(paginated.deployments.contains(where: { $0.deploymentID == "late-failure" }), "a failure beyond the first history page is discovered")
+            expect(paginated.incompleteApplicationUUIDs.isEmpty, "all fixture pages are accounted for before history is marked complete")
+            var shortLivedState = CoolifyPersistedConnectionState()
+            shortLivedState.apply([], at: baselineTime)
+            shortLivedState.apply(paginated.deployments, at: baselineTime.addingTimeInterval(300))
+            expect(shortLivedState.snapshot(health: .fresh).unacknowledgedFailureCount == 1, "historical reconciliation reports a short-lived terminal failure missed by active polling")
+
+            let fullPageRows = (0..<25).map { index in
+                ["deployment_uuid": "page-item-\(index)", "application_id": "10", "status": "finished", "created_at": "2023-11-14T22:13:20Z"]
+            }
+            let fullPageData = try JSONSerialization.data(withJSONObject: ["count": 500, "deployments": fullPageRows])
+            let budgetTransport = FixtureExternalRequestTransport()
+            let appIDs = (1...50).map { "app-\($0)" }
+            for id in appIDs {
+                budgetTransport.set("/api/v1/deployments/applications/\(id)", json: String(data: fullPageData, encoding: .utf8)!)
+            }
+            let budgetResult = try await CoolifyDeploymentAPIClient(
+                connection: connection,
+                transport: budgetTransport,
+                historyRequestSpacing: 0
+            ).reconcileHistory(applicationUUIDs: appIDs, token: "fixture-token")
+            expect(budgetResult.requestCount == CoolifyDeploymentAPIClient.maximumHistoryRequestsPerReconciliation, "history pagination stops at the per-reconciliation request budget")
+            expect(budgetResult.incompleteApplicationUUIDs.count == 50, "budget-limited pagination marks every unfinished application incomplete")
+            expect(budgetTransport.maximumConcurrentRequests == 1, "historical application requests are serialized to avoid bursts")
+        } catch {
+            expect(false, "Coolify pagination and history request-budget fixtures run: \(error)")
+        }
+
+        do {
             let terminalTransport = FixtureExternalRequestTransport()
-            terminalTransport.set("/api/v1/resources", json: #"[{"uuid":"app-1","type":"application"}]"#)
             terminalTransport.set("/api/v1/deployments", json: "[]")
-            terminalTransport.set("/api/v1/deployments/applications/app-1", json: #"{"count":0,"deployments":[]}"#)
             terminalTransport.set("/api/v1/deployments/vanished", json: #"{"deployment_uuid":"vanished","application_id":"10","status":"finished","created_at":"2023-11-14T22:13:30Z"}"#)
             let knownActive = CoolifyTrackedDeployment(
                 id: "vanished",
@@ -819,25 +888,59 @@ struct Stage2Checks {
                 createdAt: baselineTime,
                 lastObservedAt: baselineTime
             )
-            let confirmed = try await CoolifyDeploymentAPIClient(connection: connection, transport: terminalTransport).collect(
+            let confirmed = try await CoolifyDeploymentAPIClient(connection: connection, transport: terminalTransport).pollActiveDeployments(
                 token: "fixture-token",
-                knownActiveDeployments: [knownActive],
-                cachedApplicationUUIDs: ["app-1"]
+                awaitingTerminalConfirmation: [knownActive]
             )
-            expect(confirmed.requestCount == 3 && confirmed.deployments.first(where: { $0.deploymentID == "vanished" })?.lifecycle == .succeeded, "disappeared active deployment receives an explicit terminal detail lookup")
+            expect(confirmed.requestCount == 2 && confirmed.deployments.first(where: { $0.deploymentID == "vanished" })?.lifecycle == .succeeded, "disappeared active deployment receives an explicit terminal detail lookup")
 
             let removedApplicationTransport = FixtureExternalRequestTransport()
-            removedApplicationTransport.set("/api/v1/resources", json: #"[{"uuid":"app-1","type":"application"}]"#)
-            removedApplicationTransport.set("/api/v1/deployments", json: "[]")
             removedApplicationTransport.set("/api/v1/deployments/applications/missing-app", json: #"{"message":"Not found"}"#, statusCode: 404)
-            removedApplicationTransport.set("/api/v1/deployments/applications/app-1", json: #"{"count":0,"deployments":[]}"#)
-            let refreshed = try await CoolifyDeploymentAPIClient(connection: connection, transport: removedApplicationTransport).collect(
+            let missingApp = try await CoolifyDeploymentAPIClient(connection: connection, transport: removedApplicationTransport, historyRequestSpacing: 0)
+                .reconcileHistory(applicationUUIDs: ["missing-app"], token: "fixture-token")
+            expect(missingApp.incompleteApplicationUUIDs == ["missing-app"], "a stale app UUID is explicitly marked unreconciled for the next discovery refresh")
+            expect(missingApp.requestCount == 1 && removedApplicationTransport.requests.count == 1, "history 404 does not trigger an unbounded discovery retry loop")
+
+            let missingDeploymentTransport = FixtureExternalRequestTransport()
+            missingDeploymentTransport.set("/api/v1/deployments", json: "[]")
+            missingDeploymentTransport.set("/api/v1/deployments/vanished", json: #"{"message":"Not found"}"#, statusCode: 404)
+            let missingConfirmation = try await CoolifyDeploymentAPIClient(connection: connection, transport: missingDeploymentTransport)
+                .pollActiveDeployments(token: "fixture-token", awaitingTerminalConfirmation: [knownActive])
+            let unknown = missingConfirmation.deployments.first(where: { $0.deploymentID == "vanished" })
+            expect(unknown?.lifecycle == .unknown && unknown?.terminalConfirmationPending == true, "404 is visible as unknown and remains queued for explicit terminal confirmation")
+
+            let boundedTerminalTransport = FixtureExternalRequestTransport()
+            boundedTerminalTransport.set("/api/v1/deployments", json: "[]")
+            let pendingDeployments = (0..<6).map { index in
+                CoolifyTrackedDeployment(
+                    id: "pending-\(index)",
+                    applicationUUID: "app-1",
+                    lifecycle: .running,
+                    failureAcknowledged: false,
+                    createdAt: baselineTime,
+                    lastObservedAt: baselineTime
+                )
+            }
+            for deployment in pendingDeployments {
+                boundedTerminalTransport.set(
+                    "/api/v1/deployments/\(deployment.id)",
+                    json: #"{"deployment_uuid":"\#(deployment.id)","application_id":"10","status":"finished","created_at":"2023-11-14T22:13:30Z"}"#
+                )
+            }
+            let boundedClient = CoolifyDeploymentAPIClient(connection: connection, transport: boundedTerminalTransport, historyRequestSpacing: 0)
+            let firstConfirmationBatch = try await boundedClient.pollActiveDeployments(
                 token: "fixture-token",
-                knownActiveDeployments: [],
-                cachedApplicationUUIDs: ["missing-app"]
+                awaitingTerminalConfirmation: pendingDeployments
             )
-            expect(refreshed.didRefreshApplicationDiscovery && refreshed.applicationUUIDs == ["app-1"], "cached application 404 refreshes discovery and recovers in the same poll")
-            expect(refreshed.requestCount == 5 && removedApplicationTransport.requests.count == 5, "application cache recovery counts and bounds its retry requests")
+            let nextCursor = firstConfirmationBatch.nextTerminalLookupCursor ?? 0
+            let remainingPending = Array(pendingDeployments.dropFirst(CoolifyDeploymentAPIClient.maximumTerminalLookupsPerActivePoll))
+            let secondConfirmationBatch = try await boundedClient.pollActiveDeployments(
+                token: "fixture-token",
+                awaitingTerminalConfirmation: remainingPending,
+                terminalLookupCursor: nextCursor
+            )
+            expect(firstConfirmationBatch.requestCount == 5 && secondConfirmationBatch.requestCount == 3, "terminal detail checks are capped at four per active poll and continue next cycle")
+            expect(firstConfirmationBatch.deployments.filter { $0.lifecycle == .succeeded }.count == 4 && secondConfirmationBatch.deployments.filter { $0.lifecycle == .succeeded }.count == 2, "bounded terminal lookup batches explicitly confirm all tracked deployments")
         } catch {
             expect(false, "Coolify terminal confirmation and stale discovery fixtures run: \(error)")
         }
@@ -922,6 +1025,22 @@ struct Stage2Checks {
             expect(false, "invalid fixture credentials return a safe provider error")
         }
 
+        let rateLimitTransport = FixtureExternalRequestTransport()
+        rateLimitTransport.set("/api/v1/resources", json: #"{"message":"Slow down"}"#, statusCode: 429, retryAfter: "17")
+        do {
+            _ = try await AuthenticatedExternalRequestClient(connection: connection, transport: rateLimitTransport)
+                .get(path: ["resources"], token: "fixture-token")
+            expect(false, "Coolify rate limits surface a retry delay")
+        } catch let error as ExternalConnectionError {
+            if case .rateLimited(let retryAfter) = error {
+                expect(retryAfter == 17, "Retry-After seconds are preserved for the shared cooldown")
+            } else {
+                expect(false, "HTTP 429 is represented as a rate-limit condition")
+            }
+        } catch {
+            expect(false, "Coolify rate limit returns a safe provider error")
+        }
+
         let redirectTransport = FixtureExternalRequestTransport()
         redirectTransport.set(
             "/api/v1/resources",
@@ -966,7 +1085,10 @@ struct Stage2Checks {
             monitor.setEnabled(true)
             try await Task.sleep(nanoseconds: 60_000_000)
             monitor.setEnabled(false)
-            expect(monitor.pollCount == 1 && monitor.requestCount == 3, "one shared Coolify polling task completes one bounded three-request poll")
+            let disconnectedRequestCount = transport.requests.count
+            try await Task.sleep(nanoseconds: 20_000_000)
+            expect(transport.requests.count == disconnectedRequestCount, "Coolify polling is paused while the physical device is disconnected")
+            expect(monitor.pollCount == 1 && monitor.requestCount == 3, "independent startup schedules complete one active, discovery, and history request")
             expect(monitor.summary.health == .stale, "device disconnection pauses Coolify polling and marks data stale")
 
             monitor.setEnabled(true)
@@ -982,7 +1104,49 @@ struct Stage2Checks {
             monitor.setEnabled(true)
             try await Task.sleep(nanoseconds: 60_000_000)
             expect(monitor.pollCount == 3 && monitor.snapshot.health == .fresh, "Coolify polling recovers after connectivity returns")
-            expect(monitor.requestCount == 7, "Coolify polling request totals include three initial and two cached successful polls")
+            expect(monitor.requestCount == 11, "Coolify runtime counts independent active, discovery, and history requests across reconnection")
+
+            let scheduleRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ShortDock-Coolify-Schedules-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: scheduleRoot) }
+            let scheduleTransport = FixtureExternalRequestTransport(delayNanoseconds: 8_000_000)
+            scheduleTransport.set("/api/v1/resources", json: #"[{"uuid":"app-1","name":"API","type":"application"}]"#)
+            scheduleTransport.set("/api/v1/deployments", json: #"[{"deployment_uuid":"fast","application_id":"10","status":"in_progress","created_at":"2026-12-25T00:00:00Z"}]"#)
+            scheduleTransport.set("/api/v1/deployments/applications/app-1", json: #"{"count":1,"deployments":[{"deployment_uuid":"fast","application_id":"10","status":"failed","created_at":"2026-12-25T00:00:00Z"}]}"#)
+            let scheduleMonitor = try CoolifyConnectionMonitor(
+                configuration: connection,
+                stateStore: CoolifyStateStore(rootURL: scheduleRoot),
+                credentialStore: credentials,
+                transport: scheduleTransport,
+                activePollingInterval: 0.14,
+                discoveryInterval: 0.22,
+                historyInterval: 0.30,
+                historyRequestSpacing: 0
+            )
+            let scheduleStarted = ProcessInfo.processInfo.systemUptime
+            scheduleMonitor.setEnabled(true)
+            while scheduleMonitor.snapshot.activeDeploymentCount == 0 && ProcessInfo.processInfo.systemUptime - scheduleStarted < 0.5 {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            let activeDetectionMilliseconds = (ProcessInfo.processInfo.systemUptime - scheduleStarted) * 1_000
+            while scheduleMonitor.snapshot.unacknowledgedFailureCount == 0 && ProcessInfo.processInfo.systemUptime - scheduleStarted < 0.5 {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            let historicalDetectionMilliseconds = (ProcessInfo.processInfo.systemUptime - scheduleStarted) * 1_000
+            try await Task.sleep(nanoseconds: 500_000_000)
+            expect(activeDetectionMilliseconds < 100, "global active deployment is detected promptly from the independent active schedule")
+            expect(historicalDetectionMilliseconds < 250, "short-lived failed deployment is recovered by historical reconciliation after discovery")
+            expect(scheduleTransport.requests.filter { $0.url?.path == "/api/v1/deployments" }.count >= 4, "active deployment polling continues more frequently than history reconciliation")
+            expect(scheduleTransport.requests.filter { $0.url?.path == "/api/v1/resources" }.count >= 3, "application discovery follows its own slower schedule")
+            expect(scheduleTransport.requests.filter { $0.url?.path == "/api/v1/deployments/applications/app-1" }.count >= 2, "historical reconciliation follows its own five-minute-equivalent schedule")
+            expect(scheduleTransport.maximumConcurrentRequests(forPath: "/api/v1/deployments") == 1, "active polling never overlaps its own cycles")
+            expect(scheduleTransport.maximumConcurrentRequests(forPath: "/api/v1/resources") == 1, "application discovery never overlaps its own cycles")
+            expect(scheduleTransport.maximumConcurrentRequests(forPath: "/api/v1/deployments/applications/app-1") == 1, "historical reconciliation never overlaps its own cycles")
+            expect(scheduleTransport.maximumConcurrentRequests <= CoolifyDeploymentAPIClient.maximumConcurrentRequestsPerConnection, "independent Coolify schedules remain within the shared request concurrency bound")
+            scheduleMonitor.setEnabled(false)
+            let stoppedAt = scheduleTransport.requests.count
+            try await Task.sleep(nanoseconds: 150_000_000)
+            expect(scheduleTransport.requests.count == stoppedAt, "all Coolify schedules stop on disconnect without background requests")
+            print(String(format: "Coolify schedule fixture latency: active %.1f ms; historical %.1f ms; peak concurrent GETs %d", activeDetectionMilliseconds, historicalDetectionMilliseconds, scheduleTransport.maximumConcurrentRequests))
             let measuredCPUStart = processCPUTime()
             let renderStart = ProcessInfo.processInfo.systemUptime
             for _ in 0..<100 {
@@ -1026,10 +1190,11 @@ struct Stage2Checks {
             }
             expect(lcdFrameChanges == 1, "steady Coolify data avoids redundant LCD writes across ten polls")
             expect(renderElapsed < 5, "100 Coolify 64 × 64 frames render within a bounded fixture interval")
-            print(String(format: "Coolify fixtures: 3 initial / 2 cached GETs per successful poll · %.2f ms provider wall time · 100-frame render %.3f ms each / %.2f ms CPU · %d LCD frames / 10 unchanged polls · peak RSS %.1f MB", monitor.summary.lastPollMilliseconds ?? 0, renderElapsed * 10, renderCPU, lcdFrameChanges, peakResidentSetMegabytes()))
+            print(String(format: "Coolify fixtures: independent active/discovery/history schedules · %.2f ms active fixture wall time · 100-frame render %.3f ms each / %.2f ms CPU · %d LCD frames / 10 unchanged polls · peak RSS %.1f MB", monitor.summary.lastPollMilliseconds ?? 0, renderElapsed * 10, renderCPU, lcdFrameChanges, peakResidentSetMegabytes()))
 
             monitor.setEnabled(false)
-            expect(transport.maximumConcurrentRequests == 1, "reconnect and recovery never overlap requests for one connection")
+            expect(transport.maximumConcurrentRequests <= CoolifyDeploymentAPIClient.maximumConcurrentRequestsPerConnection, "reconnect and recovery remain within the shared request concurrency bound")
+            expect(transport.maximumConcurrentRequests(forPath: "/api/v1/deployments") == 1, "active deployment cycles never overlap after reconnect")
         } catch {
             expect(false, "Coolify polling lifecycle fixture runs: \(error)")
         }

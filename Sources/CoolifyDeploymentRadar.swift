@@ -77,6 +77,21 @@ struct CoolifyDeploymentObservation: Equatable, Sendable {
     let applicationUUID: String?
     let lifecycle: CoolifyDeploymentLifecycle
     let createdAt: Date?
+    let terminalConfirmationPending: Bool
+
+    init(
+        deploymentID: String,
+        applicationUUID: String?,
+        lifecycle: CoolifyDeploymentLifecycle,
+        createdAt: Date?,
+        terminalConfirmationPending: Bool = false
+    ) {
+        self.deploymentID = deploymentID
+        self.applicationUUID = applicationUUID
+        self.lifecycle = lifecycle
+        self.createdAt = createdAt
+        self.terminalConfirmationPending = terminalConfirmationPending
+    }
 }
 
 struct CoolifyTrackedDeployment: Codable, Equatable, Sendable {
@@ -86,6 +101,8 @@ struct CoolifyTrackedDeployment: Codable, Equatable, Sendable {
     var failureAcknowledged: Bool
     var createdAt: Date?
     var lastObservedAt: Date
+    // Optional to keep existing persisted archives readable.
+    var terminalConfirmationPending: Bool? = nil
 }
 
 struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
@@ -122,7 +139,8 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
                     lifecycle: observation.lifecycle,
                     failureAcknowledged: observation.lifecycle == .failed,
                     createdAt: observation.createdAt,
-                    lastObservedAt: date
+                    lastObservedAt: date,
+                    terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil
                 )
             }
             baselineEstablished = true
@@ -139,6 +157,7 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
                 guard previous.lifecycle != observation.lifecycle else {
                     deployments[observation.deploymentID]?.applicationUUID = observation.applicationUUID ?? previous.applicationUUID
                     deployments[observation.deploymentID]?.lastObservedAt = date
+                    deployments[observation.deploymentID]?.terminalConfirmationPending = observation.terminalConfirmationPending ? true : nil
                     continue
                 }
                 let transitionedFromActive = previous.lifecycle.isActive
@@ -151,7 +170,8 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
                     lifecycle: observation.lifecycle,
                     failureAcknowledged: observation.lifecycle == .failed && !isNotificationWorthy,
                     createdAt: observation.createdAt ?? previous.createdAt,
-                    lastObservedAt: date
+                    lastObservedAt: date,
+                    terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil
                 )
                 if observation.lifecycle == .succeeded && isNotificationWorthy {
                     recentSuccessUntil = date.addingTimeInterval(5)
@@ -164,7 +184,8 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
                     lifecycle: observation.lifecycle,
                     failureAcknowledged: observation.lifecycle == .failed && predatesBaseline,
                     createdAt: observation.createdAt,
-                    lastObservedAt: date
+                    lastObservedAt: date,
+                    terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil
                 )
                 if observation.lifecycle == .succeeded && !predatesBaseline {
                     recentSuccessUntil = date.addingTimeInterval(5)
@@ -183,7 +204,7 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
     }
 
     var activeDeploymentsMissingFromNextSnapshot: [CoolifyTrackedDeployment] {
-        deployments.values.filter { $0.lifecycle.isActive }
+        deployments.values.filter { $0.lifecycle.isActive || $0.terminalConfirmationPending == true }
     }
 
     private mutating func pruneTerminalHistory() {
@@ -263,8 +284,31 @@ struct CoolifyConnectionTestResult: Equatable, Sendable {
 
 struct CoolifyAPIObservation: Sendable {
     let deployments: [CoolifyDeploymentObservation]
+    let requestCount: Int
+    let responseBytes: Int
+    let durationMilliseconds: Double
+    let incompleteApplicationUUIDs: [String]
+    let nextTerminalLookupCursor: Int?
+
+    init(
+        deployments: [CoolifyDeploymentObservation],
+        requestCount: Int,
+        responseBytes: Int,
+        durationMilliseconds: Double,
+        incompleteApplicationUUIDs: [String] = [],
+        nextTerminalLookupCursor: Int? = nil
+    ) {
+        self.deployments = deployments
+        self.requestCount = requestCount
+        self.responseBytes = responseBytes
+        self.durationMilliseconds = durationMilliseconds
+        self.incompleteApplicationUUIDs = incompleteApplicationUUIDs
+        self.nextTerminalLookupCursor = nextTerminalLookupCursor
+    }
+}
+
+struct CoolifyApplicationDiscoveryObservation: Sendable {
     let applicationUUIDs: [String]
-    let didRefreshApplicationDiscovery: Bool
     let requestCount: Int
     let responseBytes: Int
     let durationMilliseconds: Double
@@ -296,17 +340,22 @@ private final class CoolifyAPIRequestMetrics: @unchecked Sendable {
 
 struct CoolifyDeploymentAPIClient: Sendable {
     static let recentHistoryTake = 25
-    static let maximumConcurrentApplicationHistoryRequests = 4
+    static let maximumTerminalLookupsPerActivePoll = 4
+    static let maximumHistoryRequestsPerReconciliation = 200
+    static let maximumConcurrentRequestsPerConnection = 3
 
     let connection: ExternalConnectionConfiguration
     let transport: any ExternalRequestTransport
+    let historyRequestSpacing: TimeInterval
 
     init(
         connection: ExternalConnectionConfiguration,
-        transport: any ExternalRequestTransport = URLSessionExternalRequestTransport()
+        transport: any ExternalRequestTransport = URLSessionExternalRequestTransport(),
+        historyRequestSpacing: TimeInterval = 0.1
     ) {
         self.connection = connection
         self.transport = transport
+        self.historyRequestSpacing = max(0, historyRequestSpacing)
     }
 
     func testConnection(token: String) async throws -> CoolifyConnectionTestResult {
@@ -340,163 +389,180 @@ struct CoolifyDeploymentAPIClient: Sendable {
         )
     }
 
-    func collect(
-        token: String,
-        knownActiveDeployments: [CoolifyTrackedDeployment],
-        cachedApplicationUUIDs: [String]? = nil
-    ) async throws -> CoolifyAPIObservation {
-        let metrics = CoolifyAPIRequestMetrics()
-        if let cachedApplicationUUIDs {
-            do {
-                return try await collect(
-                    token: token,
-                    knownActiveDeployments: knownActiveDeployments,
-                    applicationUUIDs: cachedApplicationUUIDs,
-                    didRefreshApplicationDiscovery: false,
-                    metrics: metrics
-                )
-            } catch ExternalConnectionError.httpStatus(404) {
-                // A cached application may have been removed or access may have
-                // changed. Refresh discovery and retry this poll once so one
-                // stale UUID cannot keep the whole connection unavailable.
-                return try await collect(
-                    token: token,
-                    knownActiveDeployments: knownActiveDeployments,
-                    applicationUUIDs: nil,
-                    didRefreshApplicationDiscovery: true,
-                    metrics: metrics
-                )
-            }
-        }
-        return try await collect(
-            token: token,
-            knownActiveDeployments: knownActiveDeployments,
-            applicationUUIDs: nil,
-            didRefreshApplicationDiscovery: true,
-            metrics: metrics
-        )
-    }
-
-    private func collect(
-        token: String,
-        knownActiveDeployments: [CoolifyTrackedDeployment],
-        applicationUUIDs cachedApplicationUUIDs: [String]?,
-        didRefreshApplicationDiscovery: Bool,
-        metrics: CoolifyAPIRequestMetrics
-    ) async throws -> CoolifyAPIObservation {
+    func discoverApplications(token: String) async throws -> CoolifyApplicationDiscoveryObservation {
         let started = ProcessInfo.processInfo.systemUptime
+        let metrics = CoolifyAPIRequestMetrics()
         let http = AuthenticatedExternalRequestClient(connection: connection, transport: transport)
-        let applicationUUIDs: [String]
-        if let cachedApplicationUUIDs {
-            applicationUUIDs = cachedApplicationUUIDs
-        } else {
-            metrics.requestStarted()
-            let resourcesData = try await http.get(path: ["resources"], token: token)
-            metrics.responseReceived(byteCount: resourcesData.count)
-            let resources = try JSONDecoder().decode(
-                [CoolifyResourceDTO].self,
-                from: resourcesData
-            ).filter(\.isApplication)
-            applicationUUIDs = resources.map(\.uuid)
-        }
         metrics.requestStarted()
-        let activeData = try await http.get(path: ["deployments"], token: token)
-        metrics.responseReceived(byteCount: activeData.count)
-        let activeDTOs = try JSONDecoder().decode(
-            [CoolifyDeploymentDTO].self,
-            from: activeData
-        )
-        let history = try await fetchRecentApplicationHistory(
-            applicationUUIDs: applicationUUIDs,
-            http: http,
-            token: token,
-            metrics: metrics
-        )
-
-        var byID: [String: CoolifyDeploymentObservation] = [:]
-        for applicationUUID in applicationUUIDs {
-            for deployment in history[applicationUUID] ?? [] {
-                byID[deployment.deploymentUUID] = deployment.observation(applicationUUID: applicationUUID)
-            }
-        }
-        for deployment in activeDTOs {
-            byID[deployment.deploymentUUID] = deployment.observation(
-                applicationUUID: byID[deployment.deploymentUUID]?.applicationUUID
-            )
-        }
-
-        let activeIDs = Set(activeDTOs.map(\.deploymentUUID))
-        let observedIDs = Set(byID.keys)
-        let noLongerListed = knownActiveDeployments.filter { !activeIDs.contains($0.id) && !observedIDs.contains($0.id) }
-        for deployment in noLongerListed {
-            metrics.requestStarted()
-            do {
-                let data = try await http.get(path: ["deployments", deployment.id], token: token)
-                metrics.responseReceived(byteCount: data.count)
-                let details = try JSONDecoder().decode(
-                    CoolifyDeploymentDTO.self,
-                    from: data
-                )
-                byID[deployment.id] = details.observation(applicationUUID: deployment.applicationUUID)
-            } catch ExternalConnectionError.httpStatus(404) {
-                byID[deployment.id] = CoolifyDeploymentObservation(
-                    deploymentID: deployment.id,
-                    applicationUUID: deployment.applicationUUID,
-                    lifecycle: .unknown,
-                    createdAt: nil
-                )
-            }
-        }
-
+        let data = try await http.get(path: ["resources"], token: token)
+        metrics.responseReceived(byteCount: data.count)
+        let resources = try JSONDecoder().decode([CoolifyResourceDTO].self, from: data)
+            .filter(\.isApplication)
         let measured = metrics.snapshot
-        return CoolifyAPIObservation(
-            deployments: Array(byID.values),
-            applicationUUIDs: applicationUUIDs,
-            didRefreshApplicationDiscovery: didRefreshApplicationDiscovery,
+        return CoolifyApplicationDiscoveryObservation(
+            applicationUUIDs: resources.map(\.uuid),
             requestCount: measured.requests,
             responseBytes: measured.responseBytes,
             durationMilliseconds: max(0, ProcessInfo.processInfo.systemUptime - started) * 1_000
         )
     }
 
-    private func fetchRecentApplicationHistory(
-        applicationUUIDs: [String],
-        http: AuthenticatedExternalRequestClient,
+    func pollActiveDeployments(
         token: String,
-        metrics: CoolifyAPIRequestMetrics
-    ) async throws -> [String: [CoolifyDeploymentDTO]] {
-        var result: [String: [CoolifyDeploymentDTO]] = [:]
-        let limit = Self.maximumConcurrentApplicationHistoryRequests
-        for offset in stride(from: 0, to: applicationUUIDs.count, by: limit) {
-            try Task.checkCancellation()
-            let batch = Array(applicationUUIDs[offset..<min(applicationUUIDs.count, offset + limit)])
-            let batchResults = try await withThrowingTaskGroup(of: (String, [CoolifyDeploymentDTO]).self) { group in
-                for applicationUUID in batch {
-                    group.addTask {
-                        try Task.checkCancellation()
-                        metrics.requestStarted()
-                        let data = try await http.get(
-                            path: ["deployments", "applications", applicationUUID],
-                            query: [
-                                URLQueryItem(name: "skip", value: "0"),
-                                URLQueryItem(name: "take", value: String(Self.recentHistoryTake)),
-                            ],
-                            token: token
-                        )
-                        metrics.responseReceived(byteCount: data.count)
-                        let page = try JSONDecoder().decode(CoolifyApplicationDeploymentHistoryDTO.self, from: data)
-                        return (applicationUUID, page.deployments)
-                    }
-                }
-                var values: [(String, [CoolifyDeploymentDTO])] = []
-                for try await value in group { values.append(value) }
-                return values
+        awaitingTerminalConfirmation: [CoolifyTrackedDeployment],
+        terminalLookupCursor: Int = 0
+    ) async throws -> CoolifyAPIObservation {
+        let started = ProcessInfo.processInfo.systemUptime
+        let metrics = CoolifyAPIRequestMetrics()
+        let http = AuthenticatedExternalRequestClient(connection: connection, transport: transport)
+        metrics.requestStarted()
+        let activeData = try await http.get(path: ["deployments"], token: token)
+        metrics.responseReceived(byteCount: activeData.count)
+        let activeDTOs = try JSONDecoder().decode([CoolifyDeploymentDTO].self, from: activeData)
+        var observations = activeDTOs.map { $0.observation(applicationUUID: nil) }
+        let activeIDs = Set(activeDTOs.map(\.deploymentUUID))
+        let missing = awaitingTerminalConfirmation
+            .filter { !activeIDs.contains($0.id) }
+            .sorted { $0.id < $1.id }
+        let lookupCount = min(Self.maximumTerminalLookupsPerActivePoll, missing.count)
+        let startIndex = missing.isEmpty ? 0 : terminalLookupCursor % missing.count
+        let selected = (0..<lookupCount).map { missing[(startIndex + $0) % missing.count] }
+        for (index, deployment) in selected.enumerated() {
+            if index > 0 && historyRequestSpacing > 0 {
+                try await Task.sleep(nanoseconds: UInt64(historyRequestSpacing * 1_000_000_000))
             }
-            for (id, deployments) in batchResults {
-                result[id] = deployments
+            metrics.requestStarted()
+            do {
+                let data = try await http.get(path: ["deployments", deployment.id], token: token)
+                metrics.responseReceived(byteCount: data.count)
+                let details = try JSONDecoder().decode(CoolifyDeploymentDTO.self, from: data)
+                let detailObservation = details.observation(applicationUUID: deployment.applicationUUID)
+                if detailObservation.lifecycle == .unknown {
+                    observations.append(CoolifyDeploymentObservation(
+                        deploymentID: detailObservation.deploymentID,
+                        applicationUUID: detailObservation.applicationUUID,
+                        lifecycle: detailObservation.lifecycle,
+                        createdAt: detailObservation.createdAt,
+                        terminalConfirmationPending: true
+                    ))
+                } else {
+                    observations.append(detailObservation)
+                }
+            } catch ExternalConnectionError.httpStatus(404) {
+                observations.append(CoolifyDeploymentObservation(
+                    deploymentID: deployment.id,
+                    applicationUUID: deployment.applicationUUID,
+                    lifecycle: .unknown,
+                    createdAt: deployment.createdAt,
+                    terminalConfirmationPending: true
+                ))
             }
         }
-        return result
+
+        let measured = metrics.snapshot
+        return CoolifyAPIObservation(
+            deployments: observations,
+            requestCount: measured.requests,
+            responseBytes: measured.responseBytes,
+            durationMilliseconds: max(0, ProcessInfo.processInfo.systemUptime - started) * 1_000,
+            nextTerminalLookupCursor: missing.isEmpty ? nil : (startIndex + lookupCount) % missing.count
+        )
+    }
+
+    func reconcileHistory(
+        applicationUUIDs: [String],
+        token: String
+    ) async throws -> CoolifyAPIObservation {
+        struct PaginationCursor {
+            let applicationUUID: String
+            let nextSkip: Int
+        }
+
+        let started = ProcessInfo.processInfo.systemUptime
+        let metrics = CoolifyAPIRequestMetrics()
+        let http = AuthenticatedExternalRequestClient(connection: connection, transport: transport)
+        var observations: [CoolifyDeploymentObservation] = []
+        var missingApplications: [String] = []
+        var incompleteApplications = Set<String>()
+        var pendingPages: [PaginationCursor] = []
+        var attemptedApplications = Set<String>()
+        var historyRequestCount = 0
+
+        func waitBetweenRequests() async throws {
+            try Task.checkCancellation()
+            if historyRequestCount > 0 && historyRequestSpacing > 0 {
+                try await Task.sleep(nanoseconds: UInt64(historyRequestSpacing * 1_000_000_000))
+            }
+        }
+
+        func fetchPage(applicationUUID: String, skip: Int) async throws -> CoolifyApplicationDeploymentHistoryDTO? {
+            try await waitBetweenRequests()
+            try Task.checkCancellation()
+            metrics.requestStarted()
+            historyRequestCount += 1
+            do {
+                let data = try await http.get(
+                    path: ["deployments", "applications", applicationUUID],
+                    query: [
+                        URLQueryItem(name: "skip", value: String(skip)),
+                        URLQueryItem(name: "take", value: String(Self.recentHistoryTake)),
+                    ],
+                    token: token
+                )
+                metrics.responseReceived(byteCount: data.count)
+                return try JSONDecoder().decode(CoolifyApplicationDeploymentHistoryDTO.self, from: data)
+            } catch ExternalConnectionError.httpStatus(404) {
+                missingApplications.append(applicationUUID)
+                return nil
+            }
+        }
+
+        for applicationUUID in applicationUUIDs {
+            if historyRequestCount >= Self.maximumHistoryRequestsPerReconciliation { break }
+            attemptedApplications.insert(applicationUUID)
+            guard let page = try await fetchPage(applicationUUID: applicationUUID, skip: 0) else { continue }
+            observations.append(contentsOf: page.deployments.map { $0.observation(applicationUUID: applicationUUID) })
+            let countSuggestsMore = page.count.map { $0 > page.deployments.count } ?? false
+            if page.deployments.count == Self.recentHistoryTake || countSuggestsMore {
+                if page.deployments.isEmpty {
+                    incompleteApplications.insert(applicationUUID)
+                } else {
+                    pendingPages.append(PaginationCursor(applicationUUID: applicationUUID, nextSkip: Self.recentHistoryTake))
+                }
+            }
+        }
+
+        while !pendingPages.isEmpty && historyRequestCount < Self.maximumHistoryRequestsPerReconciliation {
+            try Task.checkCancellation()
+            let cursor = pendingPages.removeFirst()
+            guard let page = try await fetchPage(applicationUUID: cursor.applicationUUID, skip: cursor.nextSkip) else {
+                continue
+            }
+            observations.append(contentsOf: page.deployments.map { $0.observation(applicationUUID: cursor.applicationUUID) })
+            let countSuggestsMore = page.count.map { $0 > cursor.nextSkip + page.deployments.count } ?? false
+            if page.deployments.count == Self.recentHistoryTake || countSuggestsMore {
+                if page.deployments.isEmpty {
+                    incompleteApplications.insert(cursor.applicationUUID)
+                } else {
+                    pendingPages.append(PaginationCursor(
+                        applicationUUID: cursor.applicationUUID,
+                        nextSkip: cursor.nextSkip + Self.recentHistoryTake
+                    ))
+                }
+            }
+        }
+
+        let incomplete = incompleteApplications.union(pendingPages.map(\.applicationUUID))
+            .union(applicationUUIDs.filter { !attemptedApplications.contains($0) })
+            .union(missingApplications)
+        let measured = metrics.snapshot
+        return CoolifyAPIObservation(
+            deployments: observations,
+            requestCount: measured.requests,
+            responseBytes: measured.responseBytes,
+            durationMilliseconds: max(0, ProcessInfo.processInfo.systemUptime - started) * 1_000,
+            incompleteApplicationUUIDs: incomplete.sorted()
+        )
     }
 }
 
@@ -510,6 +576,7 @@ private struct CoolifyResourceDTO: Decodable, Sendable {
 }
 
 private struct CoolifyApplicationDeploymentHistoryDTO: Decodable, Sendable {
+    let count: Int?
     let deployments: [CoolifyDeploymentDTO]
 }
 
@@ -558,23 +625,38 @@ struct CoolifyConnectionRuntimeSummary: Equatable, Sendable {
     let lastPollMilliseconds: Double?
     let pollCount: Int
     let requestCount: Int
+    let historyCoverageIncompleteApplicationCount: Int
 }
 
 @MainActor
 final class CoolifyConnectionMonitor {
-    nonisolated static let applicationDiscoveryRefreshInterval: TimeInterval = 60
+    nonisolated static let applicationDiscoveryRefreshInterval: TimeInterval = 300
+    nonisolated static let historicalReconciliationInterval: TimeInterval = 300
+    nonisolated static let rateLimitFallbackDelay: TimeInterval = 60
 
     let configuration: ExternalConnectionConfiguration
     private let stateStore: CoolifyStateStore
     private let credentialStore: any ExternalCredentialStoring
     private let transport: any ExternalRequestTransport
+    private let activePollingInterval: TimeInterval
+    private let discoveryInterval: TimeInterval
+    private let historyInterval: TimeInterval
+    private let historyRequestSpacing: TimeInterval
     private var state: CoolifyPersistedConnectionState
     private var cachedApplicationUUIDs: [String]?
-    private var applicationDiscoveryRefreshedAt: Date?
-    private var pollingTask: Task<Void, Never>?
-    private var pollingTaskID: UUID?
+    private var activePollingTask: Task<Void, Never>?
+    private var activePollingTaskID: UUID?
+    private var applicationDiscoveryTask: Task<Void, Never>?
+    private var applicationDiscoveryTaskID: UUID?
+    private var historyReconciliationTask: Task<Void, Never>?
+    private var historyReconciliationTaskID: UUID?
     private var successExpiryTask: Task<Void, Never>?
-    private var failureCount = 0
+    private var activeFailureCount = 0
+    private var discoveryFailureCount = 0
+    private var historyFailureCount = 0
+    private var historyCoverageIncompleteApplicationCount = 0
+    private var terminalLookupCursor = 0
+    private var rateLimitUntil: Date?
     private(set) var snapshot: CoolifyRadarSnapshot
     private(set) var summary: CoolifyConnectionRuntimeSummary
     private(set) var pollCount = 0
@@ -586,12 +668,20 @@ final class CoolifyConnectionMonitor {
         configuration: ExternalConnectionConfiguration,
         stateStore: CoolifyStateStore,
         credentialStore: any ExternalCredentialStoring,
-        transport: any ExternalRequestTransport = URLSessionExternalRequestTransport()
+        transport: any ExternalRequestTransport = URLSessionExternalRequestTransport(),
+        activePollingInterval: TimeInterval? = nil,
+        discoveryInterval: TimeInterval = CoolifyConnectionMonitor.applicationDiscoveryRefreshInterval,
+        historyInterval: TimeInterval = CoolifyConnectionMonitor.historicalReconciliationInterval,
+        historyRequestSpacing: TimeInterval = 0.1
     ) throws {
         self.configuration = configuration
         self.stateStore = stateStore
         self.credentialStore = credentialStore
         self.transport = transport
+        self.activePollingInterval = max(0.1, activePollingInterval ?? TimeInterval(configuration.pollingIntervalSeconds))
+        self.discoveryInterval = max(0.1, discoveryInterval)
+        self.historyInterval = max(0.1, historyInterval)
+        self.historyRequestSpacing = max(0, historyRequestSpacing)
         state = try stateStore.load(connectionID: configuration.id)
         let health: ExternalConnectionHealth = state.lastSuccessfulSync == nil ? .unavailable : .stale
         snapshot = state.snapshot(health: health)
@@ -601,7 +691,8 @@ final class CoolifyConnectionMonitor {
             message: "Waiting for device connection",
             lastPollMilliseconds: nil,
             pollCount: 0,
-            requestCount: 0
+            requestCount: 0,
+            historyCoverageIncompleteApplicationCount: 0
         )
     }
 
@@ -609,24 +700,54 @@ final class CoolifyConnectionMonitor {
         guard isEnabled != enabled else { return }
         isEnabled = enabled
         if enabled {
-            if pollingTask == nil { startPollingLoop() }
+            startActivePollingLoop()
+            startApplicationDiscoveryLoop()
+            if cachedApplicationUUIDs != nil { startHistoryReconciliationLoop() }
         } else {
-            pollingTask?.cancel()
+            activePollingTask?.cancel()
+            applicationDiscoveryTask?.cancel()
+            historyReconciliationTask?.cancel()
             let health: ExternalConnectionHealth = state.lastSuccessfulSync == nil ? .unavailable : .stale
             publish(health: health, message: "Polling paused while the device is disconnected", lastPollMilliseconds: summary.lastPollMilliseconds)
         }
     }
 
-    private func startPollingLoop() {
-        guard isEnabled, pollingTask == nil else { return }
+    private func startActivePollingLoop() {
+        guard isEnabled, activePollingTask == nil else { return }
         let taskID = UUID()
-        pollingTaskID = taskID
-        pollingTask = Task { @MainActor [weak self] in
-            await self?.pollLoop()
-            guard let self, self.pollingTaskID == taskID else { return }
-            self.pollingTask = nil
-            self.pollingTaskID = nil
-            if self.isEnabled { self.startPollingLoop() }
+        activePollingTaskID = taskID
+        activePollingTask = Task { @MainActor [weak self] in
+            await self?.activePollingLoop(taskID: taskID)
+            guard let self, self.activePollingTaskID == taskID else { return }
+            self.activePollingTask = nil
+            self.activePollingTaskID = nil
+            if self.isEnabled { self.startActivePollingLoop() }
+        }
+    }
+
+    private func startApplicationDiscoveryLoop() {
+        guard isEnabled, applicationDiscoveryTask == nil else { return }
+        let taskID = UUID()
+        applicationDiscoveryTaskID = taskID
+        applicationDiscoveryTask = Task { @MainActor [weak self] in
+            await self?.applicationDiscoveryLoop(taskID: taskID)
+            guard let self, self.applicationDiscoveryTaskID == taskID else { return }
+            self.applicationDiscoveryTask = nil
+            self.applicationDiscoveryTaskID = nil
+            if self.isEnabled { self.startApplicationDiscoveryLoop() }
+        }
+    }
+
+    private func startHistoryReconciliationLoop() {
+        guard isEnabled, cachedApplicationUUIDs != nil, historyReconciliationTask == nil else { return }
+        let taskID = UUID()
+        historyReconciliationTaskID = taskID
+        historyReconciliationTask = Task { @MainActor [weak self] in
+            await self?.historyReconciliationLoop(taskID: taskID)
+            guard let self, self.historyReconciliationTaskID == taskID else { return }
+            self.historyReconciliationTask = nil
+            self.historyReconciliationTaskID = nil
+            if self.isEnabled && self.cachedApplicationUUIDs != nil { self.startHistoryReconciliationLoop() }
         }
     }
 
@@ -642,65 +763,195 @@ final class CoolifyConnectionMonitor {
         publish(health: snapshot.health, message: summary.message, lastPollMilliseconds: summary.lastPollMilliseconds)
     }
 
-    private func pollLoop() async {
-        while isEnabled && !Task.isCancelled {
+    private func activePollingLoop(taskID: UUID) async {
+        while ownsActiveTask(taskID) {
             let started = ProcessInfo.processInfo.systemUptime
-            var delay = TimeInterval(configuration.pollingIntervalSeconds)
+            var delay = activePollingInterval
             do {
+                try await waitForRateLimit()
                 guard let token = try credentialStore.credential(for: configuration.id) else {
                     throw ExternalConnectionError.credentialUnavailable
                 }
-                let shouldRefreshApplicationDiscovery = Self.shouldRefreshApplicationDiscovery(
-                    lastRefresh: applicationDiscoveryRefreshedAt,
-                    now: Date()
-                )
-                let observation = try await CoolifyDeploymentAPIClient(connection: configuration, transport: transport).collect(
+                let observation = try await CoolifyDeploymentAPIClient(
+                    connection: configuration,
+                    transport: transport,
+                    historyRequestSpacing: historyRequestSpacing
+                ).pollActiveDeployments(
                     token: token,
-                    knownActiveDeployments: state.activeDeploymentsMissingFromNextSnapshot,
-                    cachedApplicationUUIDs: shouldRefreshApplicationDiscovery ? nil : cachedApplicationUUIDs
+                    awaitingTerminalConfirmation: state.activeDeploymentsMissingFromNextSnapshot,
+                    terminalLookupCursor: terminalLookupCursor
                 )
-                guard isEnabled && !Task.isCancelled else { return }
-                if observation.didRefreshApplicationDiscovery {
-                    cachedApplicationUUIDs = observation.applicationUUIDs
-                    applicationDiscoveryRefreshedAt = Date()
-                }
+                guard ownsActiveTask(taskID) else { return }
+                terminalLookupCursor = observation.nextTerminalLookupCursor ?? 0
                 state.apply(observation.deployments)
                 let statePersisted = persistState()
-                failureCount = 0
+                activeFailureCount = 0
                 pollCount += 1
                 requestCount += observation.requestCount
                 publish(
-                    health: statePersisted ? .fresh : .stale,
-                    message: statePersisted ? "Connected · read-only deployment status" : "State could not be saved to disk",
+                    health: healthAfterSuccessfulPoll(statePersisted: statePersisted),
+                    message: statusMessage(statePersisted: statePersisted),
                     lastPollMilliseconds: observation.durationMilliseconds
                 )
                 scheduleSuccessExpiry()
             } catch is CancellationError {
                 return
-            } catch let error as ExternalConnectionError {
-                failureCount += 1
-                delay = ExternalPollingBackoff.delay(
-                    interval: TimeInterval(configuration.pollingIntervalSeconds),
-                    consecutiveFailures: failureCount
-                )
-                let health: ExternalConnectionHealth = state.lastSuccessfulSync == nil ? .unavailable : .stale
-                publish(health: health, message: error.localizedDescription, lastPollMilliseconds: nil)
             } catch {
-                failureCount += 1
-                delay = ExternalPollingBackoff.delay(
-                    interval: TimeInterval(configuration.pollingIntervalSeconds),
-                    consecutiveFailures: failureCount
-                )
+                activeFailureCount += 1
+                delay = recordFailure(error, interval: activePollingInterval, failures: activeFailureCount)
                 let health: ExternalConnectionHealth = state.lastSuccessfulSync == nil ? .unavailable : .stale
-                publish(health: health, message: ExternalConnectionError.transportUnavailable.localizedDescription, lastPollMilliseconds: nil)
+                publish(health: health, message: safeMessage(for: error), lastPollMilliseconds: nil)
             }
+            guard ownsActiveTask(taskID) else { return }
             let elapsed = ProcessInfo.processInfo.systemUptime - started
             let remaining = max(0.1, delay - elapsed)
+            guard await sleep(for: remaining) else { return }
+        }
+    }
+
+    private func applicationDiscoveryLoop(taskID: UUID) async {
+        while ownsDiscoveryTask(taskID) {
+            let started = ProcessInfo.processInfo.systemUptime
+            var delay = discoveryInterval
             do {
-                try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                try await waitForRateLimit()
+                guard let token = try credentialStore.credential(for: configuration.id) else {
+                    throw ExternalConnectionError.credentialUnavailable
+                }
+                let observation = try await CoolifyDeploymentAPIClient(
+                    connection: configuration,
+                    transport: transport,
+                    historyRequestSpacing: historyRequestSpacing
+                )
+                    .discoverApplications(token: token)
+                guard ownsDiscoveryTask(taskID) else { return }
+                var unique: [String] = []
+                var seen = Set<String>()
+                for id in observation.applicationUUIDs where !id.isEmpty && seen.insert(id).inserted {
+                    unique.append(id)
+                }
+                let applicationSetChanged = cachedApplicationUUIDs != unique
+                cachedApplicationUUIDs = unique
+                discoveryFailureCount = 0
+                requestCount += observation.requestCount
+                if applicationSetChanged { historyReconciliationTask?.cancel() }
+                if historyReconciliationTask == nil { startHistoryReconciliationLoop() }
+            } catch is CancellationError {
+                return
             } catch {
+                discoveryFailureCount += 1
+                delay = recordFailure(error, interval: discoveryInterval, failures: discoveryFailureCount)
+                let health: ExternalConnectionHealth = state.lastSuccessfulSync == nil ? .unavailable : .stale
+                publish(health: health, message: safeMessage(for: error), lastPollMilliseconds: nil)
+            }
+            guard ownsDiscoveryTask(taskID) else { return }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            guard await sleep(for: max(0.1, delay - elapsed)) else { return }
+        }
+    }
+
+    private func historyReconciliationLoop(taskID: UUID) async {
+        while ownsHistoryTask(taskID) {
+            let started = ProcessInfo.processInfo.systemUptime
+            var delay = historyInterval
+            do {
+                try await waitForRateLimit()
+                guard let token = try credentialStore.credential(for: configuration.id) else {
+                    throw ExternalConnectionError.credentialUnavailable
+                }
+                guard let applicationUUIDs = cachedApplicationUUIDs else { return }
+                let observation = try await CoolifyDeploymentAPIClient(
+                    connection: configuration,
+                    transport: transport,
+                    historyRequestSpacing: historyRequestSpacing
+                )
+                    .reconcileHistory(applicationUUIDs: applicationUUIDs, token: token)
+                guard ownsHistoryTask(taskID) else { return }
+                state.apply(observation.deployments)
+                let statePersisted = persistState()
+                historyFailureCount = 0
+                historyCoverageIncompleteApplicationCount = observation.incompleteApplicationUUIDs.count
+                requestCount += observation.requestCount
+                publish(
+                    health: healthAfterSuccessfulPoll(statePersisted: statePersisted),
+                    message: statusMessage(statePersisted: statePersisted),
+                    lastPollMilliseconds: observation.durationMilliseconds
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                historyFailureCount += 1
+                delay = recordFailure(error, interval: historyInterval, failures: historyFailureCount)
+                let health: ExternalConnectionHealth = state.lastSuccessfulSync == nil ? .unavailable : .stale
+                publish(health: health, message: safeMessage(for: error), lastPollMilliseconds: nil)
+            }
+            guard ownsHistoryTask(taskID) else { return }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            guard await sleep(for: max(0.1, delay - elapsed)) else { return }
+        }
+    }
+
+    private func ownsActiveTask(_ id: UUID) -> Bool {
+        isEnabled && activePollingTaskID == id && !Task.isCancelled
+    }
+
+    private func ownsDiscoveryTask(_ id: UUID) -> Bool {
+        isEnabled && applicationDiscoveryTaskID == id && !Task.isCancelled
+    }
+
+    private func ownsHistoryTask(_ id: UUID) -> Bool {
+        isEnabled && historyReconciliationTaskID == id && !Task.isCancelled
+    }
+
+    private func waitForRateLimit() async throws {
+        while let until = rateLimitUntil {
+            let remaining = until.timeIntervalSinceNow
+            if remaining <= 0 {
+                rateLimitUntil = nil
                 return
             }
+            try await Task.sleep(nanoseconds: UInt64(min(remaining, 86_400) * 1_000_000_000))
+            try Task.checkCancellation()
+        }
+    }
+
+    private func recordFailure(_ error: Error, interval: TimeInterval, failures: Int) -> TimeInterval {
+        var delay = ExternalPollingBackoff.delay(interval: interval, consecutiveFailures: failures)
+        if let connectionError = error as? ExternalConnectionError,
+           case .rateLimited(let retryAfter) = connectionError {
+            let cooldown = min(86_400, max(1, retryAfter ?? Self.rateLimitFallbackDelay))
+            let proposedUntil = Date().addingTimeInterval(cooldown)
+            if rateLimitUntil.map({ $0 < proposedUntil }) ?? true { rateLimitUntil = proposedUntil }
+            delay = max(delay, cooldown)
+        }
+        return delay
+    }
+
+    private func safeMessage(for error: Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? ExternalConnectionError.transportUnavailable.localizedDescription
+    }
+
+    private func healthAfterSuccessfulPoll(statePersisted: Bool) -> ExternalConnectionHealth {
+        guard statePersisted,
+              activeFailureCount == 0,
+              discoveryFailureCount == 0,
+              historyFailureCount == 0,
+              historyCoverageIncompleteApplicationCount == 0 else { return .stale }
+        return .fresh
+    }
+
+    private func statusMessage(statePersisted: Bool) -> String {
+        guard statePersisted else { return "State could not be saved to disk" }
+        guard historyCoverageIncompleteApplicationCount > 0 else { return "Connected · read-only deployment status" }
+        return "History reconciliation incomplete · \(historyCoverageIncompleteApplicationCount) application(s)"
+    }
+
+    private func sleep(for delay: TimeInterval) async -> Bool {
+        do {
+            try await Task.sleep(nanoseconds: UInt64(max(0.1, delay) * 1_000_000_000))
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -739,7 +990,8 @@ final class CoolifyConnectionMonitor {
             message: message,
             lastPollMilliseconds: lastPollMilliseconds,
             pollCount: pollCount,
-            requestCount: requestCount
+            requestCount: requestCount,
+            historyCoverageIncompleteApplicationCount: historyCoverageIncompleteApplicationCount
         )
         onStateChange?(snapshot, summary)
     }
