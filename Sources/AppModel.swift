@@ -16,6 +16,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var agentRadarHasCompletedResults = false
     @Published private(set) var agentRadarHasFailures = false
     @Published private(set) var agentRadarPreview: NSImage?
+    @Published private(set) var liveTileStates: [LiveTileSourceKey: LiveTileState] = [:]
+    @Published private(set) var liveTilePreviews: [LiveTileSourceKey: NSImage] = [:]
+    @Published private(set) var customLiveTileTestState: LiveTileConnectionTestState = .idle
     @Published private(set) var radarBenchmarkRunning = false
     @Published private(set) var radarBenchmarkStatus: String?
 
@@ -24,10 +27,15 @@ final class AppModel: ObservableObject {
     private let profiles = ProfileStore()
     private let runner = MacroRunner()
     private let herdrProvider = HerdrCoreProvider()
+    private let liveTileRenderer = UniversalLiveTileRenderer()
     private let selectedProfileDefaultsKey = "ShortDock.selectedProfileName"
     private var herdrMonitoringStarted = false
     private var currentRadarFrame = AgentRadarFrame.empty
     private var displayedRadarFrames: [LCDArtworkSlot: AgentRadarFrame] = [:]
+    private var liveTileMonitors: [LiveTileSourceKey: LiveTileMonitor] = [:]
+    private var displayedLiveTileArtwork: [LCDArtworkSlot: Data] = [:]
+    private var liveTileTestToken: LiveTileCancellationToken?
+    private var liveTileTestGeneration: UInt64 = 0
     private var pageTransitions = LCDPageTransitionCoordinator()
     private var radarBenchmarkTask: Task<Void, Never>?
     private var radarBenchmarkSlot: LCDArtworkSlot?
@@ -88,11 +96,18 @@ final class AppModel: ObservableObject {
                 self.refreshRadarPresentation()
             }
         }
-        device.onConnected = { [weak self] in self?.syncConfiguredImages() }
+        device.onConnected = { [weak self] in
+            self?.syncConfiguredImages()
+            self?.configureLiveTileMonitoring()
+        }
         device.onDisconnected = { [weak self] in
             guard let self else { return }
             self.pageTransitions.disconnect()
             self.displayedRadarFrames.removeAll()
+            self.displayedLiveTileArtwork.removeAll()
+            self.cancelCustomLiveTileTest()
+            self.liveTileMonitors.values.forEach { $0.setEnabled(false) }
+            self.liveTileMonitors.removeAll()
             self.cancelRadarAnimationBenchmark(restoreArtwork: false)
         }
         herdrProvider.onUpdate = { [weak self] update in
@@ -109,6 +124,8 @@ final class AppModel: ObservableObject {
             device.start()
             device.setBrightness(profile.brightness)
         }
+        refreshLiveTilePreviews()
+        configureLiveTileMonitoring()
     }
 
 #if SHORTDOCK_UI_REVIEW
@@ -125,10 +142,51 @@ final class AppModel: ObservableObject {
             agentRadarPreview = image
         }
     }
+
+    func setPreviewLiveTileState(_ state: LiveTileState, for key: LiveTileSourceKey) {
+        var states = liveTileStates
+        states[key] = state
+        liveTileStates = states
+        refreshLiveTilePreview(for: key)
+    }
 #endif
 
     func control(_ id: String, pageID: String? = nil) -> ControlProfile {
         profile.control(id, pageID: pageID)
+    }
+
+    var tokensTodayState: LiveTileState {
+        liveTileStates[.tokensToday] ?? .unavailable
+    }
+
+    var tokensTodayPreview: NSImage? {
+        liveTilePreviews[.tokensToday]
+    }
+
+    var isCustomLiveTileTestRunning: Bool {
+        if case .running = customLiveTileTestState { return true }
+        return false
+    }
+
+    func liveTileSourceKey(for control: ControlProfile) -> LiveTileSourceKey? {
+        switch control.display {
+        case .tokensToday:
+            return .tokensToday
+        case .customLiveTile:
+            return .custom(control.customLiveTile)
+        case .staticArtwork, .agentRadar:
+            return nil
+        }
+    }
+
+    func liveTilePreview(for control: ControlProfile) -> NSImage? {
+        guard let key = liveTileSourceKey(for: control) else { return nil }
+        return liveTilePreviews[key]
+    }
+
+    func liveTileState(for control: ControlProfile) -> LiveTileState {
+        guard let key = liveTileSourceKey(for: control) else { return .unavailable }
+        return liveTileStates[key] ?? .unavailable
     }
 
     func cancelShellCommand() {
@@ -136,11 +194,23 @@ final class AppModel: ObservableObject {
     }
 
     func updateControl(_ id: String, pageID: String? = nil, _ update: (inout ControlProfile) -> Void) {
+        let previous = profile.control(id, pageID: pageID)
         var value = profile.control(id, pageID: pageID)
         update(&value)
         value.id = id
         profile.setControl(value, pageID: pageID)
         persist()
+        let displayChanged = previous.display != value.display
+        let liveTileChanged = previous.customLiveTile != value.customLiveTile
+        if displayChanged || liveTileChanged {
+            cancelCustomLiveTileTest()
+            if value.display == .agentRadar { ensureAgentRadarMonitoringIfConfigured() }
+            if let sourceKey = liveTileSourceKey(for: value) { refreshLiveTilePreview(for: sourceKey) }
+            if PadPage.isLCDKey(id), (pageID ?? profile.activePageID) == profile.activePageID {
+                configureLiveTileMonitoring()
+                syncConfiguredImages()
+            }
+        }
     }
 
     func artworkSlot(for controlID: String) -> LCDArtworkSlot? {
@@ -151,16 +221,79 @@ final class AppModel: ObservableObject {
     func radarSlot(for controlID: String, pageID: String? = nil) -> LCDArtworkSlot? {
         guard PadPage.isLCDKey(controlID) else { return nil }
         let selectedPageID = pageID ?? profile.activePageID
-        guard profile.control(controlID, pageID: selectedPageID).agentRadarEnabled else { return nil }
+        guard profile.control(controlID, pageID: selectedPageID).display == .agentRadar else { return nil }
         return LCDArtworkSlot(profileID: profile.id, pageID: selectedPageID, keyID: controlID)
     }
 
-    func setAgentRadarEnabled(_ enabled: Bool, for controlID: String, pageID: String? = nil) {
+    func setDisplay(_ display: DisplayKind, for controlID: String, pageID: String? = nil) {
         guard PadPage.isLCDKey(controlID) else { return }
         let selectedPageID = pageID ?? profile.activePageID
-        updateControl(controlID, pageID: selectedPageID) { $0.agentRadarEnabled = enabled }
-        if enabled { ensureAgentRadarMonitoringIfConfigured() }
-        if selectedPageID == profile.activePageID { syncConfiguredImages(pageID: selectedPageID) }
+        updateControl(controlID, pageID: selectedPageID) { $0.display = display }
+    }
+
+    func testCustomLiveTile(command: String) {
+        guard PadPage.isLCDKey(selectedControlID),
+              control(selectedControlID).display == .customLiveTile else { return }
+        cancelCustomLiveTileTest()
+        let slot = LCDArtworkSlot(profileID: profile.id, pageID: profile.activePageID, keyID: selectedControlID)
+        let interval = control(selectedControlID).customLiveTile.refreshIntervalSeconds
+        let configuration = CustomLiveTileConfiguration(command: command, refreshIntervalSeconds: interval)
+        let source = CustomLiveTileDataSource(configuration: configuration)
+        let token = LiveTileCancellationToken()
+        liveTileTestToken = token
+        liveTileTestGeneration &+= 1
+        let generation = liveTileTestGeneration
+        customLiveTileTestState = .running
+
+        Task.detached(priority: .utility) { [weak self] in
+            let result: Result<LiveTilePayload, Error>
+            do {
+                result = .success(try LiveTileExecutionGate.run(
+                    key: source.executionKey,
+                    cancellation: token
+                ) {
+                    try source.collect(cancellation: token)
+                })
+            } catch {
+                result = .failure(error)
+            }
+            await self?.completeCustomLiveTileTest(result, configuration: configuration, slot: slot, generation: generation)
+        }
+    }
+
+    @MainActor
+    private func completeCustomLiveTileTest(
+        _ result: Result<LiveTilePayload, Error>,
+        configuration: CustomLiveTileConfiguration,
+        slot: LCDArtworkSlot,
+        generation: UInt64
+    ) {
+        guard liveTileTestGeneration == generation,
+              profile.id == slot.profileID,
+              profile.activePageID == slot.pageID,
+              selectedControlID == slot.keyID else { return }
+        liveTileTestToken = nil
+        updateControl(slot.keyID, pageID: slot.pageID) { $0.customLiveTile = configuration }
+        switch result {
+        case .success(let payload):
+            customLiveTileTestState = .succeeded(payload)
+            var states = liveTileStates
+            var state = states[.custom(configuration)] ?? .unavailable
+            state.accept(payload)
+            states[.custom(configuration)] = state
+            liveTileStates = states
+            refreshLiveTilePreview(for: .custom(configuration))
+            uploadLiveTileArtworkIfNeeded()
+        case .failure(let error):
+            customLiveTileTestState = .failed(error.localizedDescription)
+        }
+    }
+
+    func cancelCustomLiveTileTest() {
+        liveTileTestToken?.cancel()
+        liveTileTestToken = nil
+        liveTileTestGeneration &+= 1
+        customLiveTileTestState = .idle
     }
 
     func markVisibleCompletionsReviewed() {
@@ -262,7 +395,7 @@ final class AppModel: ObservableObject {
     private func ensureAgentRadarMonitoringIfConfigured() {
         guard !herdrMonitoringStarted,
               profile.pages.contains(where: { page in
-                  (1...6).contains { page.control("key\($0)").agentRadarEnabled }
+                  (1...6).contains { page.control("key\($0)").display == .agentRadar }
               }) else { return }
         herdrMonitoringStarted = true
         herdrProvider.start()
@@ -289,9 +422,12 @@ final class AppModel: ObservableObject {
 
     func setActivePage(_ pageID: String) {
         guard profile.selectPage(pageID) else { return }
+        cancelCustomLiveTileTest()
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         selectedControlID = "key1"
         persist()
+        configureLiveTileMonitoring()
+        refreshLiveTilePreviews()
         syncConfiguredImages()
     }
 
@@ -303,7 +439,10 @@ final class AppModel: ObservableObject {
 
     private func movePage(by offset: Int) {
         guard profile.movePage(by: offset) else { return }
+        cancelCustomLiveTileTest()
         persist()
+        configureLiveTileMonitoring()
+        refreshLiveTilePreviews()
         syncConfiguredImages()
     }
 
@@ -314,17 +453,21 @@ final class AppModel: ObservableObject {
     }
 
     func selectControl(_ id: String) {
+        if selectedControlID != id { cancelCustomLiveTileTest() }
         selectedControlID = id
     }
 
     func createProfile(named name: String = "Profile") {
         cancelRadarAnimationBenchmark(restoreArtwork: false)
+        cancelCustomLiveTileTest()
         profile = profiles.create(named: name)
         UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         profileNames = profiles.names()
         selectedControlID = "key1"
         device.setBrightness(profile.brightness)
         ensureAgentRadarMonitoringIfConfigured()
+        configureLiveTileMonitoring()
+        refreshLiveTilePreviews()
         syncConfiguredImages()
         activity = "Created profile \(profile.name)"
     }
@@ -332,11 +475,14 @@ final class AppModel: ObservableObject {
     func loadProfile(_ name: String) {
         guard let loaded = profiles.load(named: name) else { return }
         cancelRadarAnimationBenchmark(restoreArtwork: false)
+        cancelCustomLiveTileTest()
         profile = loaded
         UserDefaults.standard.set(profile.name, forKey: selectedProfileDefaultsKey)
         selectedControlID = "key1"
         device.setBrightness(profile.brightness)
         ensureAgentRadarMonitoringIfConfigured()
+        configureLiveTileMonitoring()
+        refreshLiveTilePreviews()
         syncConfiguredImages()
         activity = "Loaded profile \(name)"
     }
@@ -393,7 +539,7 @@ final class AppModel: ObservableObject {
             activity = "Select one of the six LCD keys first"
             return
         }
-        if radarSlot(for: selectedControlID) != nil {
+        if radarSlot(for: selectedControlID) != nil || liveTileSourceKey(for: control(selectedControlID)) != nil {
             syncConfiguredImages()
         } else {
             uploadArt(for: key, pageID: profile.activePageID)
@@ -402,7 +548,11 @@ final class AppModel: ObservableObject {
 
     func syncConfiguredImages(pageID requestedPageID: String? = nil) {
         cancelRadarAnimationBenchmark(restoreArtwork: false)
-        guard device.isConnected else { return }
+        guard device.isConnected else {
+            liveTileMonitors.values.forEach { $0.setEnabled(false) }
+            liveTileMonitors.removeAll()
+            return
+        }
         let profileID = profile.id
         let pageID = requestedPageID ?? profile.activePageID
         guard pageID == profile.activePageID,
@@ -411,14 +561,25 @@ final class AppModel: ObservableObject {
         let transition = pageTransitions.begin(profileID: profileID, pageID: pageID)
         device.setLatestArtworkVersion(transition.version)
         displayedRadarFrames = displayedRadarFrames.filter { $0.key.profileID != profileID }
+        displayedLiveTileArtwork = displayedLiveTileArtwork.filter { $0.key.profileID != profileID }
         refreshRadarPresentationWithoutUpload()
         let radarFrame = currentRadarFrame
         var radarSlots: [LCDArtworkSlot: AgentRadarFrame] = [:]
+        var liveTileSlots: [LCDArtworkSlot: Data] = [:]
         var images: [LCDArtworkUpload] = []
         for key in 1...6 {
             let id = "key\(key)"
             let control = profile.control(id, pageID: pageID)
-            if control.agentRadarEnabled, !radarFrame.isEmpty {
+            if let sourceKey = liveTileSourceKey(for: control) {
+                let state = liveTileStates[sourceKey] ?? .unavailable
+                if let bitmap = liveTileRenderer.render(state),
+                   let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) {
+                    images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .liveTile))
+                    liveTileSlots[LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)] = fingerprint
+                    continue
+                }
+            }
+            if control.display == .agentRadar, !radarFrame.isEmpty {
                 if let bitmap = AgentRadarRenderer.makeBitmap(frame: radarFrame) {
                     let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
                     images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .agentRadar))
@@ -442,10 +603,13 @@ final class AppModel: ObservableObject {
             guard self.profile.id == profileID, self.profile.activePageID == pageID else { return }
             if succeeded {
                 self.displayedRadarFrames.merge(radarSlots) { _, new in new }
+                self.displayedLiveTileArtwork.merge(liveTileSlots) { _, new in new }
                 self.activity = "Synced page \(page.name) · HID writes accepted"
                 self.uploadRadarOverlayIfNeeded(self.currentRadarFrame)
+                self.uploadLiveTileArtworkIfNeeded()
             } else {
                 self.displayedRadarFrames = self.displayedRadarFrames.filter { $0.key.profileID != profileID }
+                self.displayedLiveTileArtwork = self.displayedLiveTileArtwork.filter { $0.key.profileID != profileID }
                 self.activity = "Page \(page.name) sync interrupted; LCD actions are paused until sync succeeds"
             }
         }
@@ -519,6 +683,121 @@ final class AppModel: ObservableObject {
             }) {
                 displayedRadarFrames[slot] = frame
             }
+        }
+    }
+
+    private func uploadLiveTileArtworkIfNeeded() {
+        guard device.isConnected,
+              pageTransitions.isReady(profileID: profile.id, pageID: profile.activePageID) else { return }
+        let profileID = profile.id
+        let pageID = profile.activePageID
+        for key in 1...6 {
+            let id = "key\(key)"
+            let control = profile.control(id, pageID: pageID)
+            guard let sourceKey = liveTileSourceKey(for: control) else { continue }
+            let state = liveTileStates[sourceKey] ?? .unavailable
+            guard let bitmap = liveTileRenderer.render(state),
+                  let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) else { continue }
+            let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
+            guard displayedLiveTileArtwork[slot] != fingerprint else { continue }
+            if device.uploadArtwork(bitmap, to: key, sourceKind: .liveTile, completion: { [weak self] succeeded in
+                guard let self, self.profile.id == profileID, self.profile.activePageID == pageID else { return }
+                if !succeeded { self.displayedLiveTileArtwork.removeValue(forKey: slot) }
+            }) {
+                displayedLiveTileArtwork[slot] = fingerprint
+            }
+        }
+    }
+
+    private func configureLiveTileMonitoring() {
+        let activeKeys = Set(profile.activePage.controls.values.compactMap { control -> LiveTileSourceKey? in
+            guard let key = liveTileSourceKey(for: control) else { return nil }
+            if case .custom(let configuration) = key {
+                let command = configuration.command.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !command.isEmpty,
+                      command.count <= CustomLiveTileConfiguration.maximumCommandCharacters else { return nil }
+            }
+            return key
+        })
+        for (key, monitor) in liveTileMonitors where !activeKeys.contains(key) {
+            monitor.setEnabled(false)
+        }
+        liveTileMonitors = liveTileMonitors.filter { activeKeys.contains($0.key) }
+
+        guard device.isConnected else {
+            liveTileMonitors.values.forEach { $0.setEnabled(false) }
+            liveTileMonitors.removeAll()
+            return
+        }
+        for key in activeKeys {
+            let monitor: LiveTileMonitor
+            if let existing = liveTileMonitors[key] {
+                monitor = existing
+            } else {
+                let initialState = liveTileStates[key] ?? .unavailable
+                monitor = LiveTileMonitor(source: key.dataSource, interval: key.interval, initialState: initialState)
+                monitor.onStateChange = { [weak self] state in
+                    guard let self else { return }
+                    var states = self.liveTileStates
+                    states[key] = state
+                    self.liveTileStates = states
+                    self.refreshLiveTilePreview(for: key)
+                    self.uploadLiveTileArtworkIfNeeded()
+                }
+                liveTileMonitors[key] = monitor
+                refreshLiveTilePreview(for: key)
+            }
+            monitor.setEnabled(true)
+        }
+    }
+
+    private func refreshLiveTilePreviews() {
+        for key in Set(liveTileStates.keys).union(profile.activePage.controls.values.compactMap(liveTileSourceKey(for:))) {
+            refreshLiveTilePreview(for: key)
+        }
+    }
+
+    private func refreshLiveTilePreview(for key: LiveTileSourceKey) {
+        let state = liveTileStates[key] ?? .unavailable
+        guard let bitmap = liveTileRenderer.render(state) else {
+            var previews = liveTilePreviews
+            previews.removeValue(forKey: key)
+            liveTilePreviews = previews
+            return
+        }
+        let image = NSImage(size: NSSize(width: 64, height: 64))
+        image.addRepresentation(bitmap)
+        var previews = liveTilePreviews
+        previews[key] = image
+        liveTilePreviews = previews
+    }
+
+    var tokensTodaySourceSummary: String {
+        switch tokensTodayState.freshness {
+        case .fresh:
+            return "Tokscale · updated"
+        case .stale:
+            return "Stale · last value retained"
+        case .unavailable:
+            return TokscaleExecutableResolver.resolve() == nil
+                ? "Tokscale executable not found"
+                : "Waiting for Tokscale data"
+        }
+    }
+
+    var customLiveTileSourceSummary: String {
+        if case .running = customLiveTileTestState {
+            return "Running configured command…"
+        }
+        let key = LiveTileSourceKey.custom(control(selectedControlID).customLiveTile)
+        let freshness = liveTileStates[key]?.freshness ?? .unavailable
+        if case .failed(let message) = customLiveTileTestState, freshness == .unavailable { return message }
+        switch freshness {
+        case .fresh:
+            if case .succeeded(let payload) = customLiveTileTestState { return "Valid JSON · \(payload.value)" }
+            return "Command · updated"
+        case .stale: return "Stale · last value retained"
+        case .unavailable: return "Test a command to validate its JSON output"
         }
     }
 

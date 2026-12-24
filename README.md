@@ -9,18 +9,31 @@ ShortDock is a native macOS command deck for the Mirabox Stream Dock N3. Configu
 - Apple Silicon Mac running macOS 14 or later
 - Xcode Command Line Tools (Swift compiler and Apple frameworks)
 - Mirabox Stream Dock N3 (`VID:PID 6603:1003`) for hardware control
+- Tokscale CLI for the optional Tokens Today live tile
 
-ShortDock uses macOS AppKit, SwiftUI, and HID APIs. It has no third-party runtime dependencies, background service, or network requirement.
+ShortDock uses macOS AppKit, SwiftUI, and HID APIs. It has no bundled third-party runtime dependencies, background service, or network requirement. Tokens Today uses an already installed Tokscale CLI when that live tile is enabled.
 
 ## Capabilities
 
 - Configure three pages of six LCD keys with custom actions, images, and text art.
+- Show local Tokscale daily token totals on a minimal Live Tile.
+- Turn a local JSON command into a custom Live Tile with a validated preview.
 - Map B7–B9 to their matching pages or keep their existing custom actions; rotary mappings stay global.
 - Assign keyboard shortcuts, app launches, or bounded shell commands to controls.
 - Adjust display brightness and keep local profiles in `~/Library/Application Support/ShortDock/Profiles`.
 - Run in the menu bar, detect reconnects, and continue macros while the app is open.
 
 The lower buttons and rotary controls are implemented from community protocol notes but have not been verified on this unit. The device does not acknowledge image rendering; a successful HID write alone cannot confirm what appears on its display.
+
+## Tokens Today live tile
+
+Enable **Tokens Today** in an LCD key's inspector. ShortDock runs Tokscale's local JSON report with `--today --offline`, so daily boundaries follow Tokscale's configured local bucket timezone and the report does not request network data. The tile refreshes every 60 seconds while its page is active and the N3 is connected. It uses Tokscale's supported client IDs together, independent of Tokscale's personal default client filter.
+
+ShortDock looks for `tokscale` on `PATH`, common Homebrew/Bun locations, and Tokscale's Bun package cache. Set `SHORTDOCK_TOKSCALE_PATH` to an executable path when it is installed elsewhere. A valid empty report displays `0`; a missing or failing CLI displays unavailable data, and later failures preserve the last value with a stale label.
+
+## Custom Live Tile
+
+Choose **Custom Live Tile** in an LCD key's Display selector, enter a local command, then select **Test command** to validate and save it. Commands print a single version 1 JSON object to standard output. Custom tiles refresh only while their page is active and the device is connected; see [the contract and local examples](docs/live-tiles.md).
 
 ## Build and install
 

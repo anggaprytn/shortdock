@@ -68,6 +68,32 @@ struct RenderUIReview {
             to: output.appendingPathComponent("small-dark-shell-advanced.png")
         )
 
+        var customTileProfile = profile
+        let customTileConfiguration = CustomLiveTileConfiguration(
+            command: "printf '%s\\n' '{\"version\":1,\"value\":\"42%\",\"label\":\"memory\",\"status\":\"normal\"}'",
+            refreshIntervalSeconds: 30
+        )
+        customTileProfile.setControl(ControlProfile(
+            id: "key1",
+            title: "Memory",
+            action: .shortcut,
+            shortcut: "⌘⇧M",
+            display: .customLiveTile,
+            customLiveTile: customTileConfiguration
+        ), pageID: "page1")
+        let customTileModel = AppModel(previewProfile: customTileProfile)
+        var customTileState = LiveTileState.unavailable
+        customTileState.accept(LiveTilePayload(value: "42%", label: "memory", status: .normal))
+        customTileModel.setPreviewLiveTileState(customTileState, for: .custom(customTileConfiguration))
+        customTileModel.selectControl("key1")
+        try render(
+            MainView(model: customTileModel),
+            width: 960,
+            height: 680,
+            appearance: .darkAqua,
+            to: output.appendingPathComponent("small-dark-custom-live-tile.png")
+        )
+
         var pageTwoProfile = profile
         pageTwoProfile.activePageID = "page2"
         pageTwoProfile.pages[1].name = "Build"
@@ -83,7 +109,7 @@ struct RenderUIReview {
         try setAppearance("light")
         try render(ActivityView(model: model), width: 560, height: 500, appearance: .aqua, to: output.appendingPathComponent("activity-light-minimum.png"))
 
-        print("Rendered eleven native SwiftUI review states across three window sizes and both appearances in \(output.path)")
+        print("Rendered twelve native SwiftUI review states across three window sizes and both appearances in \(output.path)")
     }
 
     @MainActor
@@ -116,7 +142,7 @@ struct RenderUIReview {
         profile.pages[1].name = "Build"
         profile.pages[2].name = "Stream"
         profile.setControl(ControlProfile(id: "key1", title: "Capture", action: .shortcut, shortcut: "⌘⇧C"), pageID: "page1")
-        profile.setControl(ControlProfile(id: "key2", title: "Agent Radar", action: .shortcut, shortcut: "⌘⇧R", agentRadarEnabled: true), pageID: "page1")
+        profile.setControl(ControlProfile(id: "key2", title: "Agent Radar", action: .shortcut, shortcut: "⌘⇧R", display: .agentRadar), pageID: "page1")
         profile.setControl(ControlProfile(id: "key3", title: "Meet", action: .launchApp, appPath: "/Applications/Meet.app"), pageID: "page1")
         profile.setControl(ControlProfile(id: "key4", title: "Search", action: .shortcut, shortcut: "⌘K"), pageID: "page1")
         profile.setControl(ControlProfile(id: "button7", title: "Terminal", action: .launchApp, appPath: "/System/Applications/Utilities/Terminal.app"))

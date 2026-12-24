@@ -19,8 +19,85 @@ private final class ResultBox {
     }
 }
 
+private final class LiveTileConcurrencyProbe: LiveTileDataSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    private var active = 0
+    private var peakActive = 0
+
+    var callCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
+    }
+
+    var maximumConcurrentCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peakActive
+    }
+
+    var executionKey: String { "probe" }
+
+    func collect(cancellation: LiveTileCancellationToken) throws -> LiveTilePayload {
+        lock.lock()
+        calls += 1
+        active += 1
+        peakActive = max(peakActive, active)
+        lock.unlock()
+
+        Thread.sleep(forTimeInterval: 0.25)
+
+        lock.lock()
+        active -= 1
+        lock.unlock()
+        return LiveTilePayload(value: "1", label: "probe")
+    }
+}
+
+private final class LiveTileExecutionConcurrencyRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = 0
+    private var peakActive = 0
+
+    func recordCommand() {
+        lock.lock()
+        active += 1
+        peakActive = max(peakActive, active)
+        lock.unlock()
+        Thread.sleep(forTimeInterval: 0.08)
+        lock.lock()
+        active -= 1
+        lock.unlock()
+    }
+
+    var maximumConcurrentCommands: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peakActive
+    }
+}
+
+private final class LiveTileCommandResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Result<LiveTilePayload, Error>?
+
+    func put(_ result: Result<LiveTilePayload, Error>) {
+        lock.lock()
+        stored = result
+        lock.unlock()
+    }
+
+    var value: Result<LiveTilePayload, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
 @main
 struct Stage2Checks {
+    @MainActor
     static func main() {
         testHIDInputParser()
         testLegacyControlDecoding()
@@ -28,6 +105,18 @@ struct Stage2Checks {
         testPageSpecificAndGlobalControls()
         testPageTransitionSafety()
         testBlankLCDArtwork()
+        testLiveTileFormattingAndState()
+        testCustomLiveTileContractAndMigration()
+        testCustomLiveTileCommandExecution()
+        testCustomLiveTileCancellationStopsDescendants()
+        testLocalLiveTileExamples()
+        testLiveTileGlobalConcurrencyBound()
+        testLiveTileRuntimeOverhead()
+        testLiveTileTimezoneRollover()
+        testTokscaleDailyAggregation()
+        testTokscaleCommandFailureAndMissingDependency()
+        testLiveTileMonitorDoesNotOverlapRefreshes()
+        testTokensTodayArtworkStateAndBlackBackground()
         testAgentRadarJPEGPipelineOrientation()
         testArtworkOrientationThroughJPEGPipeline()
         testShellExitAndTimeout()
@@ -52,8 +141,8 @@ struct Stage2Checks {
           "name":"Studio",
           "brightness":37,
           "controls":{
-            "key1":{"id":"key1","title":"Build","action":"shellCommand","shellCommand":"make","iconFilename":"build.png"},
-            "key6":{"id":"key6","title":"Deploy","action":"shortcut","shortcut":"⌘D"},
+            "key1":{"id":"key1","title":"Build","action":"shellCommand","shellCommand":"make","iconFilename":"build.png","agentRadarEnabled":true},
+            "key6":{"id":"key6","title":"Deploy","action":"shortcut","shortcut":"⌘D","liveTile":"tokensToday"},
             "button7":{"id":"button7","action":"shortcut","shortcut":"⌘B"},
             "button8":{"id":"button8","action":"launchApp","appPath":"/Applications/Notes.app"},
             "button9":{"id":"button9","action":"none"},
@@ -68,6 +157,8 @@ struct Stage2Checks {
             expect(profile.control("key1").title == "Build", "legacy key label moves to Page 1")
             expect(profile.control("key1").shellCommand == "make", "legacy key action settings move to Page 1")
             expect(profile.control("key1").iconFilename == "build.png", "legacy icon reference is preserved")
+            expect(profile.control("key1").display == .agentRadar, "legacy Agent Radar flag migrates into the display choice")
+            expect(profile.control("key6").display == .tokensToday, "legacy Tokens Today selection migrates into the display choice")
             expect(profile.control("key6").shortcut == "⌘D", "all six legacy LCD mappings are retained")
             expect(profile.control("key1", pageID: "page2").title.isEmpty, "Page 2 starts with empty LCD keys")
             expect(profile.control("key1", pageID: "page3").action == .none, "Page 3 starts with no key action")
@@ -132,6 +223,18 @@ struct Stage2Checks {
         expect(profile.control("key1", pageID: "page2").shellCommand == "swift test", "Page 2 action mapping is independent")
         expect(profile.control("knob1CW", pageID: "page1") == profile.control("knob1CW", pageID: "page2"), "rotary mapping remains global")
 
+        let tileWithAction = ControlProfile(id: "key3", action: .shortcut, shortcut: "⌘3", display: .tokensToday)
+        expect(tileWithAction.display == .tokensToday && tileWithAction.action == .shortcut && tileWithAction.shortcut == "⌘3", "display selection remains independent from the press action")
+        if let encoded = try? JSONEncoder().encode(tileWithAction),
+           let decoded = try? JSONDecoder().decode(ControlProfile.self, from: encoded) {
+            expect(decoded == tileWithAction, "display and key action persist together in profiles")
+            let object = (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any]
+            expect(object?["display"] as? String == "tokensToday", "new profiles persist the unified display kind")
+            expect(object?["liveTile"] == nil && object?["agentRadarEnabled"] == nil, "new profiles write only the unified display field")
+        } else {
+            expect(false, "display profile setting round trips")
+        }
+
         let starter = PadProfile.starter()
         expect(starter.pages.count == 3, "new profiles start with three pages")
         expect(starter.pageID(for: "button7", action: starter.control("button7").action) == starter.pages[0].id, "B7 maps directly to Page 1")
@@ -157,8 +260,8 @@ struct Stage2Checks {
 
         let activeSlot = LCDArtworkSlot(profileID: "Work", pageID: "page2", keyID: "key1")
         let inactiveSlot = LCDArtworkSlot(profileID: "Work", pageID: "page1", keyID: "key1")
-        expect(transitions.isReady(for: activeSlot), "dynamic art for current profile/page/key is eligible")
-        expect(!transitions.isReady(for: inactiveSlot), "inactive page dynamic art cannot overwrite visible artwork")
+        expect(transitions.isReady(for: activeSlot), "Live Tile art on the selected page is eligible after page sync")
+        expect(!transitions.isReady(for: inactiveSlot), "Live Tile art from an inactive page cannot overwrite visible artwork")
 
         let gate = ArtworkVersionGate()
         gate.setLatest(first.version)
@@ -180,6 +283,8 @@ struct Stage2Checks {
         let reconnect = transitions.begin(profileID: "Work", pageID: "page3")
         expect(!transitions.finish(retry, succeeded: true), "pre-reconnect completion cannot activate a page")
         expect(transitions.finish(reconnect, succeeded: true), "reconnect resync restores the active page")
+        let restoredLiveTile = LCDArtworkSlot(profileID: "Work", pageID: "page3", keyID: "key2")
+        expect(transitions.isReady(for: restoredLiveTile), "Live Tile art is eligible again after reconnect restoration")
     }
 
     private static func testBlankLCDArtwork() {
@@ -191,10 +296,363 @@ struct Stage2Checks {
         expect(color.redComponent == 0 && color.greenComponent == 0 && color.blueComponent == 0, "empty LCD artwork is pure black")
     }
 
+    private static func testLiveTileFormattingAndState() {
+        expect(TokensTodayArtworkRenderer.format(0) == "0", "zero usage is rendered as zero")
+        expect(TokensTodayArtworkRenderer.format(999) == "999", "sub-thousand usage remains exact")
+        expect(TokensTodayArtworkRenderer.format(1_000) == "1K", "one thousand uses compact K formatting")
+        expect(TokensTodayArtworkRenderer.format(1_200) == "1.2K", "thousands keep one decimal below 100")
+        expect(TokensTodayArtworkRenderer.format(842_000) == "842K", "hundreds of thousands use compact K formatting")
+        expect(TokensTodayArtworkRenderer.format(12_400_000) == "12.4M", "millions use one decimal below 100")
+        expect(TokensTodayArtworkRenderer.format(1_200_000_000) == "1.2B", "billions use one decimal below 100")
+
+        var state = LiveTileState.unavailable
+        expect(state.payload == nil && state.freshness == .unavailable, "initial data is unavailable rather than zero")
+        state.accept(LiveTilePayload(value: "842K", label: "tokens today"), at: Date(timeIntervalSince1970: 100))
+        expect(state.payload?.value == "842K" && state.freshness == .fresh, "successful collection records a fresh value")
+        state.markCollectionFailed()
+        expect(state.payload?.value == "842K" && state.freshness == .stale, "collection failure preserves the previous value as stale")
+        state.accept(LiveTilePayload(value: "0", label: "tokens today"), at: Date(timeIntervalSince1970: 200))
+        expect(state.payload?.value == "0" && state.freshness == .fresh, "a successful zero clears stale state")
+        state.markStaleIfOlder(than: 60, now: Date(timeIntervalSince1970: 261))
+        expect(state.freshness == .stale, "a value older than two refresh intervals is marked stale on page restoration")
+    }
+
+    private static func testCustomLiveTileContractAndMigration() {
+        let payload = try? CustomLiveTileDataSource.validate(Data(#"{"version":1,"value":"42%","label":"memory","status":"normal"}"#.utf8))
+        expect(payload == LiveTilePayload(value: "42%", label: "memory", status: .normal), "version 1 custom tile payload validates with optional label and status")
+
+        let malformed: [(String, LiveTileExecutionError)] = [
+            ("not json", .invalidJSON),
+            (#"{"version":2,"value":"42%"}"#, .unsupportedVersion),
+            (#"{"version":1,"value":42}"#, .invalidValue),
+            (#"{"version":1,"value":"42%","label":3}"#, .invalidLabel),
+            (#"{"version":1,"value":"12345678901"}"#, .invalidValue),
+            (#"{"version":1,"value":"42%","label":"abcdefghijklmnop"}"#, .invalidLabel),
+            (#"{"version":1,"value":"42%","status":"urgent"}"#, .invalidStatus),
+            (#"{"version":true,"value":"42%"}"#, .unsupportedVersion),
+        ]
+        for (json, expectedError) in malformed {
+            do {
+                _ = try CustomLiveTileDataSource.validate(Data(json.utf8))
+                expect(false, "malformed custom JSON is rejected: \(expectedError)")
+            } catch let error as LiveTileExecutionError {
+                expect(error == expectedError, "malformed custom JSON reports \(expectedError)")
+            } catch {
+                expect(false, "malformed custom JSON returns a validation error")
+            }
+        }
+
+        let clampedLow = CustomLiveTileConfiguration(command: "printf ok", refreshIntervalSeconds: 1)
+        let clampedHigh = CustomLiveTileConfiguration(command: "printf ok", refreshIntervalSeconds: 99_999)
+        expect(clampedLow.refreshIntervalSeconds == 10, "custom refresh interval cannot run more often than every 10 seconds")
+        expect(clampedHigh.refreshIntervalSeconds == 3_600, "custom refresh interval is bounded to one hour")
+
+        let legacyRadar = Data(#"{"id":"key2","action":"shortcut","agentRadarEnabled":true}"#.utf8)
+        let legacyBoth = Data(#"{"id":"key2","action":"shortcut","agentRadarEnabled":true,"liveTile":"tokensToday"}"#.utf8)
+        do {
+            let radar = try JSONDecoder().decode(ControlProfile.self, from: legacyRadar)
+            let both = try JSONDecoder().decode(ControlProfile.self, from: legacyBoth)
+            expect(radar.display == .agentRadar, "legacy Agent Radar profiles migrate safely")
+            expect(both.display == .tokensToday, "migration keeps the old Tokens Today rendering precedence")
+        } catch {
+            expect(false, "legacy display settings decode safely: \(error)")
+        }
+
+        let customJSON = Data(#"{"id":"key4","title":"Memory","action":"shortcut","shortcut":"⌘4","display":"customLiveTile","customLiveTile":{"command":"printf fixture","refreshIntervalSeconds":30}}"#.utf8)
+        if let custom = try? JSONDecoder().decode(ControlProfile.self, from: customJSON) {
+            expect(custom.display == .customLiveTile && custom.customLiveTile.command == "printf fixture", "custom command configuration decodes from a profile")
+            expect(custom.action == .shortcut && custom.shortcut == "⌘4", "custom display migration preserves the independent press action")
+        } else {
+            expect(false, "custom display profile decodes")
+        }
+    }
+
+    private static func testCustomLiveTileCommandExecution() {
+        let valid = CustomLiveTileDataSource(configuration: CustomLiveTileConfiguration(
+            command: "printf '%s\\n' '{\"version\":1,\"value\":\"42%\",\"label\":\"fixture\",\"status\":\"normal\"}'"
+        ))
+        do {
+            let payload = try valid.collect()
+            expect(payload.value == "42%" && payload.label == "fixture", "custom command returns structured tile output")
+        } catch {
+            expect(false, "deterministic custom command runs: \(error)")
+        }
+
+        let invalid = CustomLiveTileDataSource(configuration: CustomLiveTileConfiguration(command: "printf 'not json'"))
+        do {
+            _ = try invalid.collect()
+            expect(false, "custom command rejects malformed output")
+        } catch LiveTileExecutionError.invalidJSON {
+            expect(true, "malformed command output is rejected")
+        } catch {
+            expect(false, "malformed command output reports a JSON validation error: \(error)")
+        }
+
+        let failed = CustomLiveTileDataSource(configuration: CustomLiveTileConfiguration(command: "exit 7"))
+        do {
+            _ = try failed.collect()
+            expect(false, "custom command exit failures are reported")
+        } catch LiveTileExecutionError.commandFailed(7, _) {
+            expect(true, "custom command non-zero exit is reported")
+        } catch {
+            expect(false, "custom command non-zero exit reports its code: \(error)")
+        }
+
+        let excessive = CustomLiveTileDataSource(configuration: CustomLiveTileConfiguration(command: "printf '%5000s' ''"))
+        do {
+            _ = try excessive.collect()
+            expect(false, "custom command output is capped")
+        } catch LiveTileExecutionError.outputTooLarge {
+            expect(true, "custom command output above 4 KB is stopped")
+        } catch {
+            expect(false, "large custom command output reports a size limit: \(error)")
+        }
+
+        let hanging = CustomLiveTileDataSource(
+            configuration: CustomLiveTileConfiguration(command: "exec /bin/sleep 5"),
+            timeout: 0.3
+        )
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        do {
+            _ = try hanging.collect()
+            expect(false, "custom command timeout is bounded")
+        } catch LiveTileExecutionError.timedOut {
+            expect(ProcessInfo.processInfo.systemUptime - startedAt < 2, "custom command terminates promptly at its timeout")
+        } catch {
+            expect(false, "custom timeout reports a time limit: \(error)")
+        }
+
+        let empty = CustomLiveTileDataSource(configuration: CustomLiveTileConfiguration())
+        do {
+            _ = try empty.collect()
+            expect(false, "an unconfigured command does not execute")
+        } catch LiveTileExecutionError.emptyCommand {
+            expect(true, "an empty custom tile command is rejected before launch")
+        } catch {
+            expect(false, "empty command reports a configuration error: \(error)")
+        }
+    }
+
+    private static func testLocalLiveTileExamples() {
+        let memoryCommand = #"""
+        free=$(memory_pressure -Q | awk -F': ' '/System-wide memory free percentage:/ {gsub("%", "", $2); print $2; exit}')
+        case "$free" in ''|*[!0-9]*) exit 1;; esac
+        if [ "$free" -le 10 ]; then tile_status=critical; elif [ "$free" -le 20 ]; then tile_status=warning; else tile_status=normal; fi
+        printf '{"version":1,"value":"%s%%","label":"mem free","status":"%s"}\n' "$free" "$tile_status"
+        """#
+        let diskCommand = #"""
+        used=$(df -P /System/Volumes/Data | awk 'NR == 2 {gsub("%", "", $5); print $5}')
+        case "$used" in ''|*[!0-9]*) exit 1;; esac
+        if [ "$used" -ge 95 ]; then tile_status=critical; elif [ "$used" -ge 80 ]; then tile_status=warning; else tile_status=normal; fi
+        printf '{"version":1,"value":"%s%%","label":"disk used","status":"%s"}\n' "$used" "$tile_status"
+        """#
+        let fixtureCommand = "printf '%s\\n' '{\"version\":1,\"value\":\"42%\",\"label\":\"fixture\",\"status\":\"normal\"}'"
+
+        for (name, command, label) in [
+            ("macOS memory pressure", memoryCommand, "mem free"),
+            ("local disk utilization", diskCommand, "disk used"),
+            ("deterministic fixture", fixtureCommand, "fixture"),
+        ] {
+            do {
+                let payload = try CustomLiveTileDataSource(configuration: CustomLiveTileConfiguration(command: command)).collect()
+                expect(payload.version == 1 && payload.label == label && payload.status != nil, "\(name) example returns valid version 1 JSON")
+            } catch {
+                expect(false, "\(name) example executes through the universal tile contract: \(error)")
+            }
+        }
+
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<5 { _ = try? CustomLiveTileDataSource(configuration: CustomLiveTileConfiguration(command: fixtureCommand)).collect() }
+        let averageMilliseconds = (ProcessInfo.processInfo.systemUptime - startedAt) * 200
+        print(String(format: "Live Tile local command overhead: %.2f ms per fixture refresh", averageMilliseconds))
+    }
+
+    private static func testCustomLiveTileCancellationStopsDescendants() {
+        let marker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shortdock-live-tile-child-\(UUID().uuidString).txt")
+        let token = LiveTileCancellationToken()
+        let box = LiveTileCommandResultBox()
+        let finished = DispatchSemaphore(value: 0)
+        let source = CustomLiveTileDataSource(configuration: CustomLiveTileConfiguration(
+            command: "(sleep 1; echo alive > '\(marker.path)') & wait"
+        ))
+        DispatchQueue.global(qos: .utility).async {
+            do {
+                box.put(.success(try source.collect(cancellation: token)))
+            } catch {
+                box.put(.failure(error))
+            }
+            finished.signal()
+        }
+        usleep(150_000)
+        token.cancel()
+        expect(finished.wait(timeout: .now() + 2) == .success, "obsolete custom command cancellation completes promptly")
+        if case .failure(LiveTileExecutionError.cancelled)? = box.value {
+            expect(true, "obsolete custom command reports cancellation")
+        } else {
+            expect(false, "obsolete custom command stops before returning a value")
+        }
+        usleep(1_100_000)
+        let childSurvived = FileManager.default.fileExists(atPath: marker.path)
+        try? FileManager.default.removeItem(at: marker)
+        expect(!childSurvived, "obsolete custom command cancellation stops descendants")
+    }
+
+    private static func testLiveTileGlobalConcurrencyBound() {
+        let recorder = LiveTileExecutionConcurrencyRecorder()
+        DispatchQueue.concurrentPerform(iterations: 6) { index in
+            let token = LiveTileCancellationToken()
+            do {
+                try LiveTileExecutionGate.run(key: "concurrency-probe-\(index)", cancellation: token) {
+                    recorder.recordCommand()
+                }
+            } catch {
+                expect(false, "global Live Tile command gate accepts a bounded refresh: \(error)")
+            }
+        }
+        expect(recorder.maximumConcurrentCommands <= 2 && recorder.maximumConcurrentCommands > 0, "no more than two Live Tile commands execute at once")
+    }
+
+    private static func testLiveTileTimezoneRollover() {
+        let timeZone = TimeZone(identifier: "Asia/Jakarta")!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let beforeMidnight = calendar.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 23, minute: 59))!
+        let afterMidnight = calendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 0, minute: 1))!
+
+        expect(calendar.component(.day, from: beforeMidnight) == 24, "local daily report is still on the previous day before midnight")
+        expect(calendar.component(.day, from: afterMidnight) == 25, "local daily report advances after midnight")
+        expect(TokscaleLiveTileDataSource.refreshArguments.contains("--today"), "every report asks Tokscale for the current local day")
+
+        var state = LiveTileState.unavailable
+        state.accept(LiveTilePayload(value: "842K", label: "tokens today"), at: beforeMidnight)
+        state.accept(LiveTilePayload(value: "0", label: "tokens today"), at: afterMidnight)
+        expect(state.payload?.value == "0" && state.freshness == .fresh, "daily usage may reset to zero after local midnight")
+    }
+
+    private static func testTokscaleDailyAggregation() {
+        let json = Data(#"{"entries":[{"client":"codex","input":10,"output":5,"cacheRead":100,"cacheWrite":20,"reasoning":1,"cost":12.5},{"client":"claude","input":20,"output":5,"cacheRead":200,"cacheWrite":40,"reasoning":4,"cost":99}],"totalCost":111.5,"warnings":[]}"#.utf8)
+        do {
+            let total = try TokscaleLiveTileDataSource.tokenCount(in: json)
+            expect(total == 405, "daily aggregation sums token buckets across clients and models")
+        } catch {
+            expect(false, "Tokscale JSON token aggregation parses: \(error)")
+        }
+
+        let empty = Data(#"{"entries":[],"totalCost":0}"#.utf8)
+        do {
+            let total = try TokscaleLiveTileDataSource.tokenCount(in: empty)
+            expect(total == 0, "valid empty Tokscale output is legitimate zero usage")
+        } catch {
+            expect(false, "empty Tokscale JSON parses as zero: \(error)")
+        }
+    }
+
+    private static func testTokscaleCommandFailureAndMissingDependency() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ShortDock-Tokscale-checks-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let argumentLog = directory.appendingPathComponent("arguments.txt")
+            let successScript = directory.appendingPathComponent("tokscale-success")
+            let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > '\(argumentLog.path)'\nprintf '%s' '{\"entries\":[{\"input\":3,\"output\":2,\"cacheRead\":5,\"cacheWrite\":1,\"reasoning\":4}]}'\n"
+            try script.write(to: successScript, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: successScript.path)
+            let result = try TokscaleLiveTileDataSource(executableURL: successScript).collect()
+            expect(result == 15, "Tokscale executable output flows through the normalized data source")
+            let arguments = (try? String(contentsOf: argumentLog, encoding: .utf8)) ?? ""
+            expect(arguments.contains("--today") && arguments.contains("--offline") && arguments.contains("--client"), "Tokscale runs a local daily JSON report across supported clients")
+
+            let failureScript = directory.appendingPathComponent("tokscale-failure")
+            try "#!/bin/sh\nprintf 'fixture failure' >&2\nexit 7\n".write(to: failureScript, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: failureScript.path)
+            do {
+                _ = try TokscaleLiveTileDataSource(executableURL: failureScript).collect()
+                expect(false, "non-zero Tokscale exit is a collection failure")
+            } catch let error as TokscaleCollectionError {
+                if case .commandFailed(7, _) = error {
+                    expect(true, "non-zero Tokscale exit is reported")
+                } else {
+                    expect(false, "non-zero Tokscale exit is reported")
+                }
+            }
+
+            let hangingScript = directory.appendingPathComponent("tokscale-hanging")
+            try "#!/bin/sh\nexec /bin/sleep 5\n".write(to: hangingScript, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hangingScript.path)
+            do {
+                _ = try TokscaleLiveTileDataSource(executableURL: hangingScript, timeout: 1).collect()
+                expect(false, "Tokscale subprocess has a finite execution timeout")
+            } catch TokscaleCollectionError.timedOut {
+                expect(true, "Tokscale subprocess is terminated at its execution timeout")
+            }
+
+            let missingHome = directory.appendingPathComponent("empty-home", isDirectory: true)
+            try FileManager.default.createDirectory(at: missingHome, withIntermediateDirectories: true)
+            let resolved = TokscaleExecutableResolver.resolve(environment: ["PATH": ""], homeDirectory: missingHome)
+            expect(resolved == nil, "missing Tokscale dependency is detected without a fallback process")
+        } catch {
+            expect(false, "Tokscale process fixtures run: \(error)")
+        }
+    }
+
+    @MainActor
+    private static func testLiveTileMonitorDoesNotOverlapRefreshes() {
+        let source = LiveTileConcurrencyProbe()
+        let monitor = LiveTileMonitor(source: source, interval: 60)
+        monitor.setEnabled(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        monitor.setEnabled(false)
+        monitor.setEnabled(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        monitor.setEnabled(false)
+        expect(source.callCount >= 1 && source.maximumConcurrentCalls == 1, "Live Tile refreshes never overlap across disable and re-enable")
+    }
+
+    private static func testTokensTodayArtworkStateAndBlackBackground() {
+        let renderer = TokensTodayArtworkRenderer()
+        var freshState = LiveTileState.unavailable
+        freshState.accept(LiveTilePayload(value: "12.4M", label: "tokens today"))
+        var staleState = freshState
+        staleState.markCollectionFailed()
+
+        guard let fresh = renderer.render(freshState),
+              let stale = renderer.render(staleState),
+              let unavailable = renderer.render(.unavailable),
+              let zero = renderer.render({ var state = LiveTileState.unavailable; state.accept(LiveTilePayload(value: "0", label: "tokens today")); return state }()),
+              let corner = fresh.colorAt(x: 1, y: 1)?.usingColorSpace(.deviceRGB),
+              let freshFingerprint = TokensTodayArtworkRenderer.fingerprint(of: fresh),
+              let staleFingerprint = TokensTodayArtworkRenderer.fingerprint(of: stale),
+              let unavailableFingerprint = TokensTodayArtworkRenderer.fingerprint(of: unavailable),
+              let zeroFingerprint = TokensTodayArtworkRenderer.fingerprint(of: zero) else {
+            expect(false, "render Tokens Today live, stale, unavailable, and zero states")
+            return
+        }
+        expect(corner.redComponent == 0 && corner.greenComponent == 0 && corner.blueComponent == 0, "Tokens Today artwork has a pure black background")
+        expect(freshFingerprint != staleFingerprint, "stale data has a distinct rendered appearance")
+        expect(unavailableFingerprint != zeroFingerprint, "unavailable data looks different from legitimate zero usage")
+        expect(TokensTodayArtworkRenderer.fingerprint(of: renderer.render(freshState)!) == freshFingerprint, "unchanged rendered content keeps the same fingerprint")
+    }
+
+    private static func testLiveTileRuntimeOverhead() {
+        let renderer = UniversalLiveTileRenderer()
+        var state = LiveTileState.unavailable
+        state.accept(LiveTilePayload(value: "42%", label: "memory", status: .normal))
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var rendered = 0
+        for _ in 0..<100 where renderer.render(state) != nil { rendered += 1 }
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+        expect(rendered == 100 && elapsed < 5, "100 tile frames render within a bounded review interval")
+        print(String(format: "Live Tile render overhead: %.2f ms per 64 × 64 frame", elapsed * 10))
+    }
+
     private static func testArtworkOrientationThroughJPEGPipeline() {
         guard let source = asymmetricArtworkFixture(),
               let radarJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: source, sourceKind: .agentRadar),
-              let radarDecoded = NSBitmapImageRep(data: radarJPEG) else {
+              let radarDecoded = NSBitmapImageRep(data: radarJPEG),
+              let liveTileJPEG = LCDArtworkPipeline.makeDeviceJPEG(from: source, sourceKind: .liveTile),
+              let liveTileDecoded = NSBitmapImageRep(data: liveTileJPEG) else {
             expect(false, "asymmetric artwork passes through the N3 JPEG pipeline")
             return
         }
@@ -205,6 +663,7 @@ struct Stage2Checks {
         expectColor(radarDecoded, x: 55, y: 8, red: true, green: false, blue: false, "Agent Radar clockwise correction moves red to top-right")
         expectColor(radarDecoded, x: 8, y: 55, red: true, green: true, blue: false, "Agent Radar clockwise correction moves yellow to bottom-left")
         expectColor(radarDecoded, x: 55, y: 55, red: false, green: true, blue: false, "Agent Radar clockwise correction moves green to bottom-right")
+        expectColor(liveTileDecoded, x: 8, y: 8, red: false, green: false, blue: true, "Live Tile uses the existing dynamic clockwise orientation correction")
 
         let fixtureDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ShortDock-orientation-\(UUID().uuidString)", isDirectory: true)

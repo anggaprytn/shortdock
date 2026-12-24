@@ -76,6 +76,8 @@ struct MainView: View {
     @State private var showingNewProfile = false
     @State private var newProfileName = "Profile"
     @State private var pendingArtworkSlot: LCDArtworkSlot?
+    @State private var customLiveTileCommandDraft = ""
+    @State private var customLiveTileDraftSlot = ""
 
     init(model: AppModel, initialShellSettingsExpanded: Bool = false) {
         _model = ObservedObject(wrappedValue: model)
@@ -254,7 +256,9 @@ struct MainView: View {
                             iconURL: model.iconURL(for: id),
                             isSelected: model.selectedControlID == id,
                             agentRadarImage: model.agentRadarPreview,
-                            showsAgentRadar: control.agentRadarEnabled && model.agentRadarHasActivity,
+                            showsAgentRadar: control.display == .agentRadar && model.agentRadarHasActivity,
+                            liveTileImage: model.liveTilePreview(for: control),
+                            showsLiveTile: model.liveTileSourceKey(for: control) != nil,
                             side: tileSide
                         ) {
                             model.selectControl(id)
@@ -398,8 +402,7 @@ struct MainView: View {
             }
 
             if selectedIsLCD {
-                configuredArtworkSection
-                agentRadarEditor
+                displayEditor
             }
         }
         .padding(.leading, 14)
@@ -496,96 +499,215 @@ struct MainView: View {
         }
     }
 
-    private var configuredArtworkSection: some View {
-        inspectorSection(title: "Configured artwork") {
-            HStack(alignment: .top, spacing: 12) {
-                ConfiguredLCDArtworkPreview(
-                    image: configuredIconImage,
-                    title: selected.title,
-                    isEmpty: selected.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && configuredIconImage == nil
-                )
-                    .frame(width: 62, height: 62)
-                    .accessibilityLabel("Configured LCD artwork")
-
-                VStack(alignment: .leading, spacing: 7) {
-                    Button("Choose image…") {
-                        pendingArtworkSlot = model.artworkSlot(for: model.selectedControlID)
-                        showingIconImporter = pendingArtworkSlot != nil
-                    }
-                    .buttonStyle(.bordered)
-
-                    DeviceConnectionButton(device: model.device, title: "Upload text art") {
-                        model.uploadSelectedArt()
-                    }
-                    .buttonStyle(.bordered)
+    private var displayEditor: some View {
+        inspectorSection(title: "Display") {
+            Picker("Display", selection: Binding(
+                get: { selected.display },
+                set: { model.setDisplay($0, for: model.selectedControlID) }
+            )) {
+                ForEach(DisplayKind.allCases) { display in
+                    Text(display.title).tag(display)
                 }
-                Spacer(minLength: 0)
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+
+            switch selected.display {
+            case .staticArtwork:
+                staticArtworkEditor
+            case .agentRadar:
+                agentRadarDisplayEditor
+            case .tokensToday:
+                tokensTodayDisplayEditor
+            case .customLiveTile:
+                customLiveTileEditor
             }
         }
     }
 
-    private var agentRadarEditor: some View {
-        inspectorSection(title: "Agent Radar") {
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle(isOn: Binding(
-                    get: { selected.agentRadarEnabled },
-                    set: { model.setAgentRadarEnabled($0, for: model.selectedControlID) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Adaptive display")
-                            .font(.callout.weight(.medium))
-                        Text("Live session state appears separately from configured artwork.")
+    private var staticArtworkEditor: some View {
+        HStack(alignment: .top, spacing: 12) {
+            ConfiguredLCDArtworkPreview(
+                image: configuredIconImage,
+                title: selected.title,
+                isEmpty: selected.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && configuredIconImage == nil
+            )
+            .frame(width: 62, height: 62)
+            .accessibilityLabel("Static LCD artwork")
+
+            VStack(alignment: .leading, spacing: 7) {
+                Button("Choose image…") {
+                    pendingArtworkSlot = model.artworkSlot(for: model.selectedControlID)
+                    showingIconImporter = pendingArtworkSlot != nil
+                }
+                .buttonStyle(.bordered)
+
+                DeviceConnectionButton(device: model.device, title: "Upload text art") {
+                    model.uploadSelectedArt()
+                }
+                .buttonStyle(.bordered)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var agentRadarDisplayEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 12) {
+                Group {
+                    if model.agentRadarHasActivity {
+                        LCDArtworkPreview(image: model.agentRadarPreview, emptyLabel: "Waiting")
+                            .accessibilityLabel("Agent Radar LCD preview")
+                    } else {
+                        ConfiguredLCDArtworkPreview(
+                            image: configuredIconImage,
+                            title: selected.title,
+                            isEmpty: selected.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && configuredIconImage == nil
+                        )
+                        .accessibilityLabel("Static Agent Radar fallback artwork")
+                    }
+                }
+                .frame(width: 62, height: 62)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Live session state with static artwork fallback")
+                        .font(.callout.weight(.medium))
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(model.agentRadarConnected ? Color.green : Color.secondary)
+                            .frame(width: 7, height: 7)
+                        Text(model.agentRadarConnected
+                            ? "Herdr Core · \(model.agentRadarSessionCount) sessions"
+                            : "Waiting for Herdr Core")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
+                    if model.agentRadarHiddenSessionCount > 0 {
+                        Text("+\(model.agentRadarHiddenSessionCount) hidden")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(model.radarBenchmarkRunning)
+                .padding(.top, 2)
+                Spacer(minLength: 0)
+            }
 
-                HStack(alignment: .top, spacing: 12) {
-                    LCDArtworkPreview(
-                        image: selected.agentRadarEnabled && model.agentRadarHasActivity ? model.agentRadarPreview : nil,
-                        emptyLabel: selected.agentRadarEnabled ? "Waiting" : "Off"
-                    )
-                    .frame(width: 62, height: 62)
-                    .accessibilityLabel("Live Agent Radar output")
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Live LCD output")
-                            .font(.callout.weight(.medium))
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(model.agentRadarConnected ? Color.green : Color.secondary)
-                                .frame(width: 7, height: 7)
-                            Text(model.agentRadarConnected
-                                ? "Herdr Core · \(model.agentRadarSessionCount) sessions"
-                                : "Waiting for Herdr Core")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                        if model.agentRadarHiddenSessionCount > 0 {
-                            Text("+\(model.agentRadarHiddenSessionCount) hidden")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.top, 2)
-                    Spacer(minLength: 0)
+            if model.agentRadarHasActivity {
+                if model.agentRadarHasCompletedResults {
+                    Button("Mark visible results reviewed") { model.markVisibleCompletionsReviewed() }
+                        .buttonStyle(.link)
                 }
-
-                if selected.agentRadarEnabled && model.agentRadarHasActivity {
-                    if model.agentRadarHasCompletedResults {
-                        Button("Mark visible results reviewed") { model.markVisibleCompletionsReviewed() }
-                            .buttonStyle(.link)
-                    }
-                    if model.agentRadarHasFailures {
-                        Button("Mark visible failures resolved") { model.resolveVisibleFailures() }
-                            .buttonStyle(.link)
-                    }
+                if model.agentRadarHasFailures {
+                    Button("Mark visible failures resolved") { model.resolveVisibleFailures() }
+                        .buttonStyle(.link)
                 }
             }
         }
+    }
+
+    private var tokensTodayDisplayEditor: some View {
+        liveTilePreviewRow(
+            image: model.tokensTodayPreview,
+            summary: model.tokensTodaySourceSummary,
+            accessibilityLabel: "Tokens Today LCD preview"
+        )
+    }
+
+    private var customLiveTileEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Run a local command that prints one JSON object. Press action stays configured above.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            TextEditor(text: customLiveTileCommandBinding)
+                .font(.system(.callout, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .padding(5)
+                .frame(height: 64)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .accessibilityLabel("Custom Live Tile command")
+
+            HStack(spacing: 8) {
+                Text("Refresh")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Picker("Refresh interval", selection: Binding(
+                    get: { selected.customLiveTile.refreshIntervalSeconds },
+                    set: { interval in
+                        model.updateControl(model.selectedControlID) {
+                            $0.customLiveTile.refreshIntervalSeconds = interval
+                        }
+                    }
+                )) {
+                    Text("10 sec").tag(10)
+                    Text("30 sec").tag(30)
+                    Text("1 min").tag(60)
+                    Text("5 min").tag(300)
+                    Text("15 min").tag(900)
+                }
+                .labelsHidden()
+                .fixedSize()
+
+                Spacer(minLength: 0)
+                Button {
+                    model.testCustomLiveTile(command: customLiveTileCommandBinding.wrappedValue)
+                } label: {
+                    if case .running = model.customLiveTileTestState {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Test command")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(customLiveTileCommandBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || model.isCustomLiveTileTestRunning)
+            }
+
+            Text("V1 · optional label/status · 8 sec timeout · 4 KB output")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            liveTilePreviewRow(
+                image: model.liveTilePreview(for: selected),
+                summary: model.customLiveTileSourceSummary,
+                accessibilityLabel: "Custom Live Tile LCD preview"
+            )
+        }
+    }
+
+    private func liveTilePreviewRow(image: NSImage?, summary: String, accessibilityLabel: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            LCDArtworkPreview(image: image, emptyLabel: "Unavailable")
+                .frame(width: 62, height: 62)
+                .accessibilityLabel(accessibilityLabel)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Live LCD output")
+                    .font(.callout.weight(.medium))
+                Text(summary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, 2)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var customLiveTileCommandBinding: Binding<String> {
+        let slot = "\(model.profile.id)|\(model.profile.activePageID)|\(model.selectedControlID)"
+        return Binding(
+            get: {
+                customLiveTileDraftSlot == slot
+                    ? customLiveTileCommandDraft
+                    : selected.customLiveTile.command
+            },
+            set: { value in
+                customLiveTileDraftSlot = slot
+                customLiveTileCommandDraft = value
+            }
+        )
     }
 
     private var activePageNumber: Int {
@@ -680,6 +802,8 @@ private struct ControlTile: View {
     let isSelected: Bool
     let agentRadarImage: NSImage?
     let showsAgentRadar: Bool
+    let liveTileImage: NSImage?
+    let showsLiveTile: Bool
     let side: CGFloat
     let onSelect: () -> Void
 
@@ -696,7 +820,19 @@ private struct ControlTile: View {
                 ZStack {
                     Rectangle().fill(Color.black)
 
-                    if showsAgentRadar, let agentRadarImage {
+                    if showsLiveTile {
+                        if let liveTileImage {
+                            Image(nsImage: liveTileImage)
+                                .resizable()
+                                .interpolation(.none)
+                                .scaledToFit()
+                                .padding(5)
+                        } else {
+                            Text("UNAVAILABLE")
+                                .font(.system(size: 6, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if showsAgentRadar, let agentRadarImage {
                         Image(nsImage: agentRadarImage)
                             .resizable()
                             .interpolation(.none)
@@ -1062,7 +1198,7 @@ struct ActivityView: View {
         }
         let keyNumber = Int(model.selectedControlID.dropFirst(3)) ?? 0
         let key = model.control(model.selectedControlID)
-        guard key.agentRadarEnabled else {
+        guard key.display == .agentRadar else {
             return "LCD Key \(keyNumber) is selected. Enable Agent Radar on it to run a benchmark."
         }
         return "LCD Key \(keyNumber) on \(model.profile.activePage.name) is selected."

@@ -24,6 +24,55 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum DisplayKind: String, Codable, CaseIterable, Identifiable {
+    case staticArtwork
+    case agentRadar
+    case tokensToday
+    case customLiveTile
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .staticArtwork: return "Static artwork"
+        case .agentRadar: return "Agent Radar"
+        case .tokensToday: return "Tokens Today"
+        case .customLiveTile: return "Custom Live Tile"
+        }
+    }
+}
+
+struct CustomLiveTileConfiguration: Codable, Equatable, Hashable {
+    static let minimumRefreshIntervalSeconds = 10
+    static let maximumRefreshIntervalSeconds = 3_600
+    static let defaultRefreshIntervalSeconds = 60
+    static let maximumCommandCharacters = 4_096
+
+    var command: String
+    var refreshIntervalSeconds: Int
+
+    init(command: String = "", refreshIntervalSeconds: Int = Self.defaultRefreshIntervalSeconds) {
+        self.command = command
+        self.refreshIntervalSeconds = min(
+            Self.maximumRefreshIntervalSeconds,
+            max(Self.minimumRefreshIntervalSeconds, refreshIntervalSeconds)
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case command, refreshIntervalSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            command: (try? values.decode(String.self, forKey: .command)) ?? "",
+            refreshIntervalSeconds: (try? values.decode(Int.self, forKey: .refreshIntervalSeconds))
+                ?? Self.defaultRefreshIntervalSeconds
+        )
+    }
+}
+
 struct ControlProfile: Codable, Equatable, Identifiable {
     var id: String
     var title: String = ""
@@ -33,10 +82,14 @@ struct ControlProfile: Codable, Equatable, Identifiable {
     var shellCommand: String = ""
     var shellTimeoutSeconds: Int? = nil
     var iconFilename: String? = nil
-    var agentRadarEnabled: Bool = false
+    var display: DisplayKind = .staticArtwork
+    var customLiveTile = CustomLiveTileConfiguration()
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, action, shortcut, appPath, shellCommand, shellTimeoutSeconds, iconFilename, agentRadarEnabled
+        case id, title, action, shortcut, appPath, shellCommand, shellTimeoutSeconds, iconFilename
+        case display, customLiveTile
+        // Read-only aliases used by profiles saved before display selection was unified.
+        case agentRadarEnabled, liveTile
     }
 
     init(
@@ -48,7 +101,8 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         shellCommand: String = "",
         shellTimeoutSeconds: Int? = nil,
         iconFilename: String? = nil,
-        agentRadarEnabled: Bool = false
+        display: DisplayKind = .staticArtwork,
+        customLiveTile: CustomLiveTileConfiguration = CustomLiveTileConfiguration()
     ) {
         self.id = id
         self.title = title
@@ -58,7 +112,8 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         self.shellCommand = shellCommand
         self.shellTimeoutSeconds = shellTimeoutSeconds
         self.iconFilename = iconFilename
-        self.agentRadarEnabled = agentRadarEnabled
+        self.display = display
+        self.customLiveTile = customLiveTile
     }
 
     init(from decoder: Decoder) throws {
@@ -71,7 +126,41 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         shellCommand = try values.decodeIfPresent(String.self, forKey: .shellCommand) ?? ""
         shellTimeoutSeconds = try values.decodeIfPresent(Int.self, forKey: .shellTimeoutSeconds)
         iconFilename = try values.decodeIfPresent(String.self, forKey: .iconFilename)
-        agentRadarEnabled = try values.decodeIfPresent(Bool.self, forKey: .agentRadarEnabled) ?? false
+        customLiveTile = (try? values.decode(CustomLiveTileConfiguration.self, forKey: .customLiveTile))
+            ?? CustomLiveTileConfiguration()
+
+        let savedDisplay = (try? values.decodeIfPresent(DisplayKind.self, forKey: .display)) ?? nil
+        if let savedDisplay {
+            display = savedDisplay
+        } else {
+            let legacyLiveTile = (try? values.decodeIfPresent(String.self, forKey: .liveTile)) ?? nil
+            let legacyAgentRadar = (try? values.decodeIfPresent(Bool.self, forKey: .agentRadarEnabled)) ?? false
+            // Older code rendered Tokens Today before Agent Radar when both flags
+            // were set, so retain that precedence for malformed or hand-edited files.
+            if legacyLiveTile == "tokensToday" {
+                display = .tokensToday
+            } else if legacyAgentRadar {
+                display = .agentRadar
+            } else {
+                display = .staticArtwork
+            }
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(title, forKey: .title)
+        try values.encode(action, forKey: .action)
+        try values.encode(shortcut, forKey: .shortcut)
+        try values.encode(appPath, forKey: .appPath)
+        try values.encode(shellCommand, forKey: .shellCommand)
+        try values.encodeIfPresent(shellTimeoutSeconds, forKey: .shellTimeoutSeconds)
+        try values.encodeIfPresent(iconFilename, forKey: .iconFilename)
+        try values.encode(display, forKey: .display)
+        if customLiveTile != CustomLiveTileConfiguration() {
+            try values.encode(customLiveTile, forKey: .customLiveTile)
+        }
     }
 }
 
