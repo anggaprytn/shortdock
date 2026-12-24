@@ -324,39 +324,15 @@ struct MainView: View {
         HStack(spacing: 5) {
             ForEach(0..<model.profile.visiblePages.count, id: \.self) { index in
                 let page = model.profile.visiblePages[index]
-                let isActive = page.id == model.profile.activePageID
-
-                Group {
-                    if isActive {
-                        TextField("Page \(index + 1)", text: Binding(
-                            get: { model.profile.visiblePages[index].name },
-                            set: { model.renamePage(page.id, to: $0) }
-                        ))
-                        .textFieldStyle(.plain)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(1)
-                        .accessibilityLabel("Page \(index + 1) name, active")
-                    } else {
-                        Button {
-                            model.setActivePage(page.id)
-                        } label: {
-                            Text(page.name.isEmpty ? "Page \(index + 1)" : page.name)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Activate Page \(index + 1): \(page.name)")
-                    }
-                }
-                .font(.callout.weight(isActive ? .semibold : .medium))
-                .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.78))
-                .padding(.horizontal, 9)
-                .frame(maxWidth: .infinity, minHeight: 34)
-                .background {
-                    if isActive {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.accentColor.opacity(0.12))
-                    }
+                PageTab(
+                    number: index + 1,
+                    name: Binding(
+                        get: { model.profile.visiblePages[index].name },
+                        set: { model.renamePage(page.id, to: $0) }
+                    ),
+                    isActive: page.id == model.profile.activePageID
+                ) {
+                    model.setActivePage(page.id)
                 }
             }
         }
@@ -795,6 +771,100 @@ struct MainView: View {
     }
 }
 
+private struct PageTab: View {
+    let number: Int
+    @Binding var name: String
+    let isActive: Bool
+    let onSelect: () -> Void
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+
+    private var title: String {
+        name.isEmpty ? "Page \(number)" : name
+    }
+
+    private var tabShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+    }
+
+    var body: some View {
+        Group {
+            if isActive {
+                tabSurface(isActive: true, isHovered: isHovered) {
+                    TextField("Page \(number)", text: $name)
+                        .textFieldStyle(.plain)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
+                        .focused($isFocused)
+                }
+                .accessibilityLabel("Page \(number) name, active")
+                .accessibilityAddTraits(.isSelected)
+            } else {
+                Button(action: onSelect) {
+                    tabSurface(isActive: false, isHovered: false) {
+                        Text(title)
+                            .lineLimit(1)
+                            .textSelection(.disabled)
+                    }
+                }
+                .buttonStyle(SubtleButtonStyle(isHovered: isHovered, cornerRadius: 7))
+                .focused($isFocused)
+                .accessibilityLabel("Activate Page \(number): \(title)")
+                .accessibilityHint("Switches to this page and synchronizes its LCD keys.")
+            }
+        }
+        .onHover { isHovered = $0 }
+    }
+
+    private func tabSurface<Content: View>(
+        isActive: Bool,
+        isHovered: Bool,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .font(.callout.weight(isActive ? .semibold : .medium))
+            .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.78))
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 9)
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .background {
+                if isActive {
+                    tabShape.fill(Color.accentColor.opacity(0.12))
+                }
+            }
+            .overlay {
+                tabShape
+                    .fill(Color.primary.opacity(isHovered ? 0.035 : 0))
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                tabShape
+                    .stroke(isFocused ? Color.accentColor : .clear, lineWidth: isFocused ? 1.5 : 0)
+                    .padding(1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+    }
+}
+
+private struct SubtleButtonStyle: ButtonStyle {
+    let isHovered: Bool
+    let cornerRadius: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.08 : (isHovered ? 0.035 : 0)))
+                    .allowsHitTesting(false)
+            }
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+    }
+}
+
 private struct ControlTile: View {
     let index: Int
     let title: String
@@ -806,6 +876,8 @@ private struct ControlTile: View {
     let showsLiveTile: Bool
     let side: CGFloat
     let onSelect: () -> Void
+
+    @State private var isHovered = false
 
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var hasConfiguredArtwork: Bool { !trimmedTitle.isEmpty || iconURL != nil }
@@ -870,10 +942,12 @@ private struct ControlTile: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity)
+                    .textSelection(.disabled)
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SubtleButtonStyle(isHovered: isHovered, cornerRadius: 8))
+        .onHover { isHovered = $0 }
         .accessibilityLabel("LCD key \(index), \(caption)\(isSelected ? ", selected" : "")")
     }
 }
@@ -883,6 +957,8 @@ private struct PhysicalButtonTile: View {
     let summary: String
     let isSelected: Bool
     let action: () -> Void
+
+    @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
@@ -902,8 +978,11 @@ private struct PhysicalButtonTile: View {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .stroke(isSelected ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: isSelected ? 1.5 : 1)
             }
+            .contentShape(Rectangle())
+            .textSelection(.disabled)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SubtleButtonStyle(isHovered: isHovered, cornerRadius: 7))
+        .onHover { isHovered = $0 }
         .accessibilityLabel("\(title), configured action: \(summary)\(isSelected ? ", selected" : "")")
     }
 }
