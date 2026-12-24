@@ -4,7 +4,7 @@ Audit date: 2026-12-25. The feature freeze is in effect. Sentinel remains deferr
 
 ## Recommendation
 
-**NO-GO for release approval until physical acceptance and daily-use testing pass.** Automated checks pass and a signed local candidate is prepared at `~/Applications/ShortDock.app` (version 0.2.0, build 3). The build 2 bundle was preserved at `~/Applications/ShortDock.app.previous-Polling-20261225`. ShortDock was not launched or restarted; the running process, if any, still has its previously loaded code.
+**GO for v0.2.0 publication.** Stage 2 checks pass, and the signed local candidate is version 0.2.0, build 3. The previous working bundle was preserved. The owner reports manually testing the current application and confirming that existing functionality works. The detailed physical acceptance matrix was not recorded here, and no seven-day endurance test has been performed. ShortDock was not launched or restarted during release preparation.
 
 ## Confirmed defects and severity
 
@@ -37,8 +37,8 @@ The one-application mock returned 28,422 bytes across one discovery, one active,
 
 | Validation | Measured result | Scope |
 | --- | ---: | --- |
-| Active detection | 11–15 ms | Fixture transport with an accelerated 140 ms schedule; 8 ms request delay. |
-| Historical terminal detection | 20 ms | Fixture transport with accelerated schedules; after fixture discovery. |
+| Active detection | 10.8 ms | Fixture transport with accelerated schedules and an 8 ms request delay. |
+| Historical terminal detection | 22.1 ms | Fixture transport with accelerated schedules; after fixture discovery. |
 | Peak concurrent GETs | 2 observed; code bound 3 | Independent schedules; one request per schedule. |
 | History request burst | 1 concurrent | Serialized pagination fixture. |
 | Pagination beyond the first page | 2 GETs found a terminal failure at offset 25 | 30-row fixture with an explicit `skip=25` response. |
@@ -46,6 +46,8 @@ The one-application mock returned 28,422 bytes across one discovery, one active,
 | Duplicate notification state | 1 failure after active and repeated history observations | Same deployment UUID across both paths. |
 | 429 handling | `Retry-After: 17` parsed as 17 seconds | Fixture response. |
 | Disconnect/reconnect/outage | Passed | Local fixture; polling stops, resumes immediately, and recovers after 503. |
+| Unchanged LCD output | 1 frame across 10 polls | Render fingerprint deduplication fixture. |
+| Coolify persistence | 7.28 ms wall / 3.99 ms CPU per save | Atomic save of a 341-deployment fixture. |
 
 These request counts and timings come from fixtures and schedule arithmetic, not production Coolify traffic. Active deployments are detected on the configured cadence. A deployment that starts and finishes between active polls can be discovered later by historical reconciliation: typically within one five-minute history interval for an existing app, and within up to five minutes of application discovery plus scan time for a newly added app. The page budget and API ordering limits below are detection gaps, not proof of complete history.
 
@@ -69,19 +71,19 @@ The active page shares one provider instance per source key. Coolify is shared b
 | --- | --- | --- |
 | Agent Radar | Local event stream | Unix socket subscription; remains active while disconnected if configured. |
 | Tokens Today | 60 seconds | Up to 1,440 Tokscale subprocesses/day while active. |
-| Network | 1-second throughput, 15-second latency | Up to 86,400 local samples and 5,760 TCP probes/day. Previous fixture review measured about 0.2 ms wall/sample. |
-| System Stats | 2 seconds; disk every 60 seconds | Up to 43,200 native samples/day; previous fixture review measured under 0.01 ms/sample. |
+| Network | 1-second throughput, 15-second latency | Up to 86,400 local samples and 5,760 TCP probes/day. Stage 2 measured 0.156 ms wall/sample and 15.611 ms process CPU across 100 samples. |
+| System Stats | 2 seconds; disk every 60 seconds | Up to 43,200 native samples/day; Stage 2 measured 0.004 ms per native sample. |
 | Spotify Now Playing | 2.5 seconds while active | AppleScript metadata reads; album art is requested only on an uncached cover URL. |
 | Coolify Deployments | Configured active interval; discovery/history every five minutes | Counts above; bounded history pagination and up to four rotating on-demand detail lookups per active poll. |
 | Custom Live Tiles | 10–3,600 seconds; default 60 | One subprocess per refresh, global limit of two local commands. User-authored commands may perform their own network work. |
 
-Spotify source artwork is held in a 16-entry/8 MiB in-memory LRU; rendered frames are capped at 24 entries/384 KiB; failed-artwork retry records are capped at 32. These are implementation bounds. The test harness did not inspect private live-process cache occupancy. Unchanged Coolify render fixtures produced one LCD fingerprint across ten polls.
+Spotify source artwork is held in a 16-entry/8 MiB in-memory LRU; rendered frames are capped at 24 entries/384 KiB; failed-artwork retry records are capped at 32. These are implementation bounds. The test harness did not inspect private live-process cache occupancy. Stage 2 measured Live Tile rendering at 0.14 ms per 64 × 64 frame and custom-command fixture refresh at 27.74 ms; unchanged Coolify render fixtures produced one LCD fingerprint across ten polls.
 
 The previous read-only process sample on a static-art page showed about 0.59 seconds cumulative CPU over 10 seconds and 29.6–63.2 MiB RSS. That sample did not attribute work to providers and did not cover all providers active together. No live subprocess or production network tracing was performed for this change.
 
 ## Configuration durability and artwork
 
-A fresh pre-build backup is at `~/Library/Application Support/ShortDock-ManualBackups/ReleaseAudit-Polling-20261225`. The complete `Application Support/ShortDock` tree and `local.shortdock.app.plist` were copied to isolated backup storage. The 563 support files and preference file were hash-verified; total copied bytes including preferences were 601,207,756. No restore or cleanup was performed. Keychain contents are not part of the backup.
+A fresh pre-build backup was made in isolated local storage. The complete ShortDock Application Support tree and preference file were hash-verified (563 support files; 601,207,756 copied bytes including preferences). No restore or cleanup was performed. Keychain contents are not part of the backup.
 
 The existing ShortDock process continued to update `AgentRadar.json` and `CoolifyDeployments.json` after that snapshot. Profile, artwork, preferences, and connection configuration files still matched the snapshot on a read-only comparison. The backup remains the verified pre-build snapshot; no active files were restored or overwritten.
 
@@ -91,24 +93,14 @@ The active profile has 48 artwork files: 18 referenced files (10.7 MB), 30 unref
 
 `Tools/verify-stage2.sh` passed after the final source changes. It covered schedule separation, request estimates, pagination and request budget, terminal state confirmation, baseline suppression, duplicate failure prevention, failure acknowledgment persistence, 429 retry delay, outage/reconnect, disconnected pause, unchanged LCD fingerprints, rapid input/page behavior, concurrent providers, overlays, network recovery, and canonical preview orientation. The signed candidate passed deep strict code-signature verification, and `plutil -lint Resources/Info.plist` passed.
 
+The release build script also produced a fresh ad-hoc development bundle; deep strict signature verification and `plutil -lint` passed. It was not launched. A gitleaks scan of the 2.43 MB tracked release tree found no leaks, and a source/document scan found no absolute user paths or local account identifiers. README links resolve, and the three protocol-reference URLs returned HTTP 200. The replacement hero is 2,298 × 1,728 pixels at 462,941 bytes, down from 1,282,606 bytes at the same dimensions; visual review found no noticeable degradation or visible credentials, endpoints, or personal paths.
+
 Fixture validation does not exercise the production Coolify API, physical USB timing, N3 rendering, or sustained daily use.
 
-### Manual physical acceptance checklist
+### Manual physical acceptance
 
-- Compare canonical preview and all six physical LCD keys for orientation.
-- Switch pages rapidly while turning and pressing each rotary control; confirm input remains responsive and the latest page wins.
-- Exercise Spotify and volume overlays, then verify an unacknowledged Coolify failure retains priority until acknowledged.
-- Disconnect and reconnect during provider activity; confirm polling pauses, status becomes stale, and data resynchronizes.
-- Test network loss and recovery with the configured probe host.
-- Confirm Coolify success, failure, cancellation, 404/unknown, and a short-lived deployment found by history.
-- Leave ShortDock in normal daily use and check CPU, memory, artwork persistence, and device behavior.
+The owner reports that the current application was manually tested and existing functionality worked. This report does not claim a specific unrecorded test matrix. Lower-button and rotary protocol codes remain unverified on this unit, LCD output has no device acknowledgement, and seven-day endurance testing has not occurred.
 
-## Proposed v0.2.0 changelog
+## v0.2.0 changelog
 
-- Add three-page profiles, rotary presets, System Volume feedback, and versioned page synchronization.
-- Add shared System Stats, Network, Tokens Today, Spotify Now Playing, Agent Radar, Custom, and Coolify Live Tiles.
-- Add portable profile/artwork backup and restore, rotating recovery snapshots, and persisted Coolify failure acknowledgment state.
-- Improve N3 LCD orientation handling and serialize versioned HID artwork writes.
-- Separate Coolify active deployment polling from five-minute discovery and paginated historical reconciliation.
-- Preserve explicit terminal confirmation, rate-limit cooldowns, and visible incomplete-history state.
-- Defer Sentinel until its authenticated health summary API is ready.
+See the verified release summary in [CHANGELOG.md](../CHANGELOG.md). No Sentinel or Notify integration is included.

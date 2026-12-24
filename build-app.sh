@@ -28,7 +28,22 @@ swiftc \
   "$ROOT_DIR"/Sources/*.swift \
   -o "$CONTENTS/MacOS/ShortDock"
 
-SIGNING_IDENTITY="${SHORTDOCK_SIGNING_IDENTITY:-Apple Development: anggaprytna@gmail.com (MQSCA999G8)}"
+SIGNING_IDENTITY="${SHORTDOCK_SIGNING_IDENTITY:-}"
+if [[ -z "$SIGNING_IDENTITY" ]]; then
+  case "$APP_PATH" in
+    "$ROOT_DIR"/build/*)
+      SIGNING_IDENTITY="-"
+      ;;
+    *)
+      SIGNING_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F '"' '/Apple Development:/ { print $2; exit }')"
+      if [[ -z "$SIGNING_IDENTITY" ]]; then
+        printf 'No valid Apple Development identity was found. Set SHORTDOCK_SIGNING_IDENTITY, or build an ad-hoc copy under %s/build.\n' "$ROOT_DIR" >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
+
 if [[ "$SIGNING_IDENTITY" == "-" ]]; then
   case "$APP_PATH" in
     "$ROOT_DIR"/build/*) ;;
@@ -39,7 +54,7 @@ if [[ "$SIGNING_IDENTITY" == "-" ]]; then
   esac
 else
   if ! security find-identity -v -p codesigning 2>/dev/null | awk -v identity="$SIGNING_IDENTITY" 'index($0, identity) > 0 { found = 1 } END { exit !found }'; then
-    printf 'The configured signing identity is unavailable: %s. Install it or set SHORTDOCK_SIGNING_IDENTITY to the intended stable Apple Development identity.\n' "$SIGNING_IDENTITY" >&2
+    printf 'The configured signing identity is unavailable. Install it or set SHORTDOCK_SIGNING_IDENTITY to a valid local Apple Development identity.\n' >&2
     exit 1
   fi
 fi

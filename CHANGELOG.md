@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 · Ambient Intelligence — 2026-12-25
+
+- Add three-page profiles with independent action and display configuration, rotary controls, and versioned LCD synchronization.
+- Add adaptive Live Tiles for Agent Radar, Tokscale daily AI usage, native system stats, network telemetry, Spotify Now Playing, custom commands, and Coolify deployments.
+- Add Spotify track-change artwork and system-volume feedback, plus persistent Coolify lifecycle and failure notifications.
+- Add atomic configuration writes, recovery snapshots, and portable profile, artwork, and settings backup and restore; keep external API credentials in macOS Keychain and out of backups.
+- Improve LCD orientation consistency, frame deduplication, page transitions, and serialized HID output.
+- Reduce Coolify polling with independent active, discovery, and historical reconciliation schedules, explicit terminal confirmation, pagination budgets, and rate-limit handling.
+
 ## 0.1.0 — 2026-12-23
 
 - Initial source release for the Mirabox Stream Dock N3 family.
