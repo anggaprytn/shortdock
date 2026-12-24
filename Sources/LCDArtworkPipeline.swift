@@ -5,6 +5,7 @@ enum LCDArtworkSourceKind: Equatable {
     case configured
     case agentRadar
     case liveTile
+    case systemVolumeFeedback
 }
 
 /// Owns the source-specific N3 JPEG preparation. Configured artwork keeps its
@@ -20,7 +21,7 @@ enum LCDArtworkPipeline {
         case .configured:
             guard let adapterCorrected = applyN3AdapterCorrection(to: source) else { return nil }
             output = adapterCorrected
-        case .agentRadar, .liveTile:
+        case .agentRadar, .liveTile, .systemVolumeFeedback:
             guard let lcdCorrected = rotate(source, by: -.pi / 2) else { return nil }
             output = lcdCorrected
         }

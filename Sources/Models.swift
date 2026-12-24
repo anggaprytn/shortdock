@@ -5,6 +5,7 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
     case shortcut
     case launchApp
     case shellCommand
+    case systemMediaKey
     case previousPage
     case nextPage
     case pageNavigation
@@ -17,9 +18,61 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
         case .shortcut: return "Keyboard shortcut"
         case .launchApp: return "Open an app"
         case .shellCommand: return "Run a shell command"
+        case .systemMediaKey: return "System media key"
         case .previousPage: return "Previous page"
         case .nextPage: return "Next page"
         case .pageNavigation: return "Activate its page"
+        }
+    }
+}
+
+enum SystemMediaKeyAction: String, Codable, CaseIterable, Identifiable {
+    case previousTrack
+    case playPause
+    case nextTrack
+    case volumeDown
+    case toggleMute
+    case volumeUp
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .previousTrack: return "Previous track"
+        case .playPause: return "Play / pause"
+        case .nextTrack: return "Next track"
+        case .volumeDown: return "Volume down"
+        case .toggleMute: return "Mute / unmute"
+        case .volumeUp: return "Volume up"
+        }
+    }
+
+    var mediaKeyCode: Int {
+        switch self {
+        case .volumeUp: return 0
+        case .volumeDown: return 1
+        case .toggleMute: return 7
+        case .playPause: return 16
+        case .nextTrack: return 17
+        case .previousTrack: return 18
+        }
+    }
+}
+
+enum RotaryPreset: String, Codable, CaseIterable, Identifiable {
+    case custom
+    case spotify
+    case systemVolume
+    case workspaceNavigation
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .custom: return "Custom"
+        case .spotify: return "Spotify"
+        case .systemVolume: return "System Volume"
+        case .workspaceNavigation: return "Workspace Navigation"
         }
     }
 }
@@ -169,13 +222,14 @@ struct ControlProfile: Codable, Equatable, Identifiable {
     var appPath: String = ""
     var shellCommand: String = ""
     var shellTimeoutSeconds: Int? = nil
+    var systemMediaKey: SystemMediaKeyAction = .playPause
     var iconFilename: String? = nil
     var display: DisplayKind = .staticArtwork
     var systemStats = SystemStatsConfiguration.defaults
     var customLiveTile = CustomLiveTileConfiguration()
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, action, shortcut, appPath, shellCommand, shellTimeoutSeconds, iconFilename
+        case id, title, action, shortcut, appPath, shellCommand, shellTimeoutSeconds, systemMediaKey, iconFilename
         case display, systemStats, customLiveTile
         // Read-only aliases used by profiles saved before display selection was unified.
         case agentRadarEnabled, liveTile
@@ -189,6 +243,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         appPath: String = "",
         shellCommand: String = "",
         shellTimeoutSeconds: Int? = nil,
+        systemMediaKey: SystemMediaKeyAction = .playPause,
         iconFilename: String? = nil,
         display: DisplayKind = .staticArtwork,
         systemStats: SystemStatsConfiguration = .defaults,
@@ -201,6 +256,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         self.appPath = appPath
         self.shellCommand = shellCommand
         self.shellTimeoutSeconds = shellTimeoutSeconds
+        self.systemMediaKey = systemMediaKey
         self.iconFilename = iconFilename
         self.display = display
         self.systemStats = systemStats
@@ -216,6 +272,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         appPath = try values.decodeIfPresent(String.self, forKey: .appPath) ?? ""
         shellCommand = try values.decodeIfPresent(String.self, forKey: .shellCommand) ?? ""
         shellTimeoutSeconds = try values.decodeIfPresent(Int.self, forKey: .shellTimeoutSeconds)
+        systemMediaKey = try values.decodeIfPresent(SystemMediaKeyAction.self, forKey: .systemMediaKey) ?? .playPause
         iconFilename = try values.decodeIfPresent(String.self, forKey: .iconFilename)
         systemStats = (try? values.decode(SystemStatsConfiguration.self, forKey: .systemStats))
             ?? .defaults
@@ -249,6 +306,7 @@ struct ControlProfile: Codable, Equatable, Identifiable {
         try values.encode(appPath, forKey: .appPath)
         try values.encode(shellCommand, forKey: .shellCommand)
         try values.encodeIfPresent(shellTimeoutSeconds, forKey: .shellTimeoutSeconds)
+        if action == .systemMediaKey { try values.encode(systemMediaKey, forKey: .systemMediaKey) }
         try values.encodeIfPresent(iconFilename, forKey: .iconFilename)
         try values.encode(display, forKey: .display)
         if systemStats != .defaults {
@@ -298,16 +356,26 @@ struct PadProfile: Codable, Equatable, Identifiable {
     var controls: [String: ControlProfile]
     var pages: [PadPage]
     var activePageID: String
+    var rotaryPresets: [String: RotaryPreset]
+    var systemVolumeFeedback: SystemVolumeFeedbackConfiguration
 
     private enum CodingKeys: String, CodingKey {
-        case name, brightness, controls, pages, activePageID
+        case name, brightness, controls, pages, activePageID, rotaryPresets, systemVolumeFeedback
     }
 
     var id: String { name }
 
     static let pageIDs = ["page1", "page2", "page3"]
 
-    init(name: String, brightness: Int, controls: [String: ControlProfile], pages: [PadPage]? = nil, activePageID: String? = nil) {
+    init(
+        name: String,
+        brightness: Int,
+        controls: [String: ControlProfile],
+        pages: [PadPage]? = nil,
+        activePageID: String? = nil,
+        rotaryPresets: [String: RotaryPreset] = [:],
+        systemVolumeFeedback: SystemVolumeFeedbackConfiguration = SystemVolumeFeedbackConfiguration()
+    ) {
         self.name = name
         self.brightness = brightness
 
@@ -330,6 +398,11 @@ struct PadProfile: Codable, Equatable, Identifiable {
         }
         self.pages = fixedPages + Array(sourcePages.dropFirst(3))
         self.controls = controls.filter { !PadPage.isLCDKey($0.key) }
+        self.rotaryPresets = Dictionary(uniqueKeysWithValues: (1...3).map { knob in
+            let key = Self.rotaryPresetKey(for: knob)
+            return (key, rotaryPresets[key] ?? .custom)
+        })
+        self.systemVolumeFeedback = systemVolumeFeedback
 
         if let activePageID, let oldIndex = sourcePages.firstIndex(where: { $0.id == activePageID }), oldIndex < 3 {
             self.activePageID = self.pages[oldIndex].id
@@ -347,7 +420,18 @@ struct PadProfile: Codable, Equatable, Identifiable {
         let controls = try values.decodeIfPresent([String: ControlProfile].self, forKey: .controls) ?? [:]
         let pages = try values.decodeIfPresent([PadPage].self, forKey: .pages)
         let activePageID = try values.decodeIfPresent(String.self, forKey: .activePageID)
-        self.init(name: name, brightness: brightness, controls: controls, pages: pages, activePageID: activePageID)
+        let rotaryPresets = try values.decodeIfPresent([String: RotaryPreset].self, forKey: .rotaryPresets) ?? [:]
+        let systemVolumeFeedback = (try? values.decode(SystemVolumeFeedbackConfiguration.self, forKey: .systemVolumeFeedback))
+            ?? SystemVolumeFeedbackConfiguration()
+        self.init(
+            name: name,
+            brightness: brightness,
+            controls: controls,
+            pages: pages,
+            activePageID: activePageID,
+            rotaryPresets: rotaryPresets,
+            systemVolumeFeedback: systemVolumeFeedback
+        )
     }
 
     func encode(to encoder: Encoder) throws {
@@ -357,6 +441,10 @@ struct PadProfile: Codable, Equatable, Identifiable {
         try values.encode(controls, forKey: .controls)
         try values.encode(pages, forKey: .pages)
         try values.encode(activePageID, forKey: .activePageID)
+        try values.encode(rotaryPresets, forKey: .rotaryPresets)
+        if systemVolumeFeedback != SystemVolumeFeedbackConfiguration() {
+            try values.encode(systemVolumeFeedback, forKey: .systemVolumeFeedback)
+        }
     }
 
     var activePage: PadPage {
@@ -416,8 +504,88 @@ struct PadProfile: Codable, Equatable, Identifiable {
             guard let index = pages.firstIndex(where: { $0.id == selectedPageID }) else { return }
             pages[index].controls[control.id] = control
         } else {
+            let previous = controls[control.id] ?? ControlProfile(id: control.id)
             controls[control.id] = control
+            if Self.rotaryActionChanged(previous, control),
+               let knob = Self.knobNumber(forControlID: control.id) {
+                rotaryPresets[Self.rotaryPresetKey(for: knob)] = .custom
+            }
         }
+    }
+
+    func rotaryPreset(forKnob knob: Int) -> RotaryPreset {
+        rotaryPresets[Self.rotaryPresetKey(for: knob)] ?? .custom
+    }
+
+    mutating func setRotaryPreset(_ preset: RotaryPreset, forKnob knob: Int) {
+        guard (1...3).contains(knob) else { return }
+        rotaryPresets[Self.rotaryPresetKey(for: knob)] = preset
+    }
+
+    mutating func applyRotaryPreset(_ preset: RotaryPreset, toKnob knob: Int) {
+        guard (1...3).contains(knob) else { return }
+        guard preset != .custom else {
+            setRotaryPreset(.custom, forKnob: knob)
+            return
+        }
+
+        let mappings: [(String, ActionKind, String?, SystemMediaKeyAction?)]
+        switch preset {
+        case .custom:
+            return
+        case .spotify:
+            mappings = [
+                ("CCW", .systemMediaKey, nil, .previousTrack),
+                ("Press", .systemMediaKey, nil, .playPause),
+                ("CW", .systemMediaKey, nil, .nextTrack),
+            ]
+        case .systemVolume:
+            mappings = [
+                ("CCW", .systemMediaKey, nil, .volumeDown),
+                ("Press", .systemMediaKey, nil, .toggleMute),
+                ("CW", .systemMediaKey, nil, .volumeUp),
+            ]
+        case .workspaceNavigation:
+            mappings = [
+                ("CCW", .shortcut, "⌃←", nil),
+                ("Press", .shortcut, "⌃↑", nil),
+                ("CW", .shortcut, "⌃→", nil),
+            ]
+        }
+
+        for (direction, action, shortcut, mediaKey) in mappings {
+            let id = "knob\(knob)\(direction)"
+            var control = self.control(id)
+            control.action = action
+            if let shortcut { control.shortcut = shortcut }
+            if let mediaKey { control.systemMediaKey = mediaKey }
+            setControl(control)
+        }
+        setRotaryPreset(preset, forKnob: knob)
+    }
+
+    mutating func applyRecommendedRotarySetup() {
+        applyRotaryPreset(.spotify, toKnob: 1)
+        applyRotaryPreset(.systemVolume, toKnob: 2)
+        applyRotaryPreset(.workspaceNavigation, toKnob: 3)
+    }
+
+    static func knobNumber(forControlID id: String) -> Int? {
+        guard id.hasPrefix("knob"),
+              let number = Int(id.dropFirst(4).prefix(while: \.isNumber)),
+              (1...3).contains(number) else { return nil }
+        return number
+    }
+
+    private static func rotaryPresetKey(for knob: Int) -> String { "knob\(knob)" }
+
+    private static func rotaryActionChanged(_ lhs: ControlProfile, _ rhs: ControlProfile) -> Bool {
+        lhs.action != rhs.action
+            || lhs.shortcut != rhs.shortcut
+            || lhs.appPath != rhs.appPath
+            || lhs.shellCommand != rhs.shellCommand
+            || lhs.shellTimeoutSeconds != rhs.shellTimeoutSeconds
+            || lhs.systemMediaKey != rhs.systemMediaKey
     }
 
     func pageID(for controlID: String, action: ActionKind) -> String? {

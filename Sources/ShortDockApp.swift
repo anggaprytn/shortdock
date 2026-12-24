@@ -90,6 +90,7 @@ struct MainView: View {
 
     private var selected: ControlProfile { model.control(model.selectedControlID) }
     private var selectedIsLCD: Bool { PadPage.isLCDKey(model.selectedControlID) }
+    private var selectedKnobNumber: Int? { PadProfile.knobNumber(forControlID: model.selectedControlID) }
 
     private var shellEditorHeight: CGFloat {
         let commandLines = selected.shellCommand.components(separatedBy: .newlines)
@@ -366,6 +367,11 @@ struct MainView: View {
                 .textFieldStyle(.roundedBorder)
             }
 
+            if let knob = selectedKnobNumber {
+                rotaryPresetEditor(for: knob)
+                if knob == 2 { systemVolumeFeedbackEditor }
+            }
+
             inspectorSection(title: "Action") {
                 Picker("Action", selection: Binding(
                     get: { selected.action },
@@ -384,6 +390,62 @@ struct MainView: View {
         .padding(.leading, 14)
         .padding(.trailing, 2)
         .padding(.vertical, 2)
+    }
+
+    private func rotaryPresetEditor(for knob: Int) -> some View {
+        inspectorSection(title: "Rotary preset") {
+            Picker("Preset", selection: Binding(
+                get: { model.profile.rotaryPreset(forKnob: knob) },
+                set: { model.applyRotaryPreset($0, toKnob: knob) }
+            )) {
+                ForEach(RotaryPreset.allCases) { preset in
+                    Text(preset.title).tag(preset)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+
+            Button {
+                model.applyRecommendedRotarySetup()
+            } label: {
+                Label("Apply recommended setup", systemImage: "wand.and.stars")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .buttonStyle(.bordered)
+            .help("Knob 1: Spotify · Knob 2: System Volume · Knob 3: Workspace Navigation")
+            .accessibilityHint("Applies all three recommended rotary presets at once.")
+        }
+    }
+
+    private var systemVolumeFeedbackEditor: some View {
+        inspectorSection(title: "LCD volume feedback") {
+            Toggle("Show current volume", isOn: Binding(
+                get: { model.profile.systemVolumeFeedback.isEnabled },
+                set: { enabled in
+                    var configuration = model.profile.systemVolumeFeedback
+                    configuration.isEnabled = enabled
+                    model.setSystemVolumeFeedback(configuration)
+                }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Picker("Display on", selection: Binding(
+                get: { model.profile.systemVolumeFeedback.targetKey },
+                set: { key in
+                    var configuration = model.profile.systemVolumeFeedback
+                    configuration.targetKey = key
+                    model.setSystemVolumeFeedback(configuration)
+                }
+            )) {
+                ForEach(1...6, id: \.self) { key in
+                    Text("LCD Key \(key)").tag(key)
+                }
+            }
+            .disabled(!model.profile.systemVolumeFeedback.isEnabled)
+            .accessibilityHint("Temporarily displays the actual system volume on this key.")
+        }
     }
 
     @ViewBuilder
@@ -410,7 +472,26 @@ struct MainView: View {
                     set: { value in model.updateControl(model.selectedControlID) { $0.shortcut = value } }
                 ))
                 .textFieldStyle(.roundedBorder)
-                Text("Use ⌘, ⇧, ⌥, or ⌃ with a letter, number, or F key.")
+                Text("Use ⌘, ⇧, ⌥, or ⌃ with a letter, number, arrow, or F key.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Open Accessibility settings") { model.openAccessibilitySettings() }
+                    .buttonStyle(.link)
+            }
+        case .systemMediaKey:
+            VStack(alignment: .leading, spacing: 7) {
+                Picker("Media key", selection: Binding(
+                    get: { selected.systemMediaKey },
+                    set: { value in model.updateControl(model.selectedControlID) { $0.systemMediaKey = value } }
+                )) {
+                    ForEach(SystemMediaKeyAction.allCases) { action in
+                        Text(action.title).tag(action)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+
+                Text(systemMediaKeyDescription(selected.systemMediaKey))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Button("Open Accessibility settings") { model.openAccessibilitySettings() }
@@ -824,6 +905,8 @@ struct MainView: View {
                 .map(String.init) ?? ""
             let concise = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
             return concise.isEmpty ? "Command" : String(concise.prefix(16))
+        case .systemMediaKey:
+            return control.systemMediaKey.title
         case .previousPage:
             return "Previous page"
         case .nextPage:
@@ -835,6 +918,15 @@ struct MainView: View {
             }
             let page = model.profile.visiblePages[index]
             return page.name.isEmpty ? "Page \(index + 1)" : page.name
+        }
+    }
+
+    private func systemMediaKeyDescription(_ action: SystemMediaKeyAction) -> String {
+        switch action {
+        case .previousTrack, .playPause, .nextTrack:
+            return "Sends macOS media controls to the active media player, such as Spotify."
+        case .volumeDown, .toggleMute, .volumeUp:
+            return "Uses the native macOS volume keys and HUD. macOS handles outputs without adjustable volume."
         }
     }
 

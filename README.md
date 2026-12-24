@@ -20,6 +20,9 @@ ShortDock uses macOS AppKit, SwiftUI, and HID APIs. It has no bundled third-part
 - Show native CPU, RAM, and system volume utilization on a System Stats Live Tile.
 - Turn a local JSON command into a custom Live Tile with a validated preview.
 - Map B7–B9 to their matching pages or keep their existing custom actions; rotary mappings stay global.
+- Set each knob to Spotify, System Volume, Workspace Navigation, or Custom, and apply the recommended three-knob setup in one click.
+- Use native macOS media keys for Spotify and System Volume so the system keeps its own volume increments, boundaries, and HUD.
+- Temporarily show the actual system volume on a configurable LCD key, with Key 3 as the default target.
 - Assign keyboard shortcuts, app launches, or bounded shell commands to controls.
 - Adjust display brightness and keep local profiles in `~/Library/Application Support/ShortDock/Profiles`.
 - Run in the menu bar, detect reconnects, and continue macros while the app is open.

@@ -15,6 +15,7 @@ enum ShortcutParser {
         "9": 25, "7": 26, "8": 28, "0": 29, "O": 31, "U": 32, "I": 34,
         "P": 35, "L": 37, "J": 38, "K": 40, "N": 45, "M": 46,
         "TAB": 48, "SPACE": 49, "ESC": 53, "RETURN": 36, "ENTER": 36,
+        "←": 123, "→": 124, "↓": 125, "↑": 126,
         "F1": 122, "F2": 120, "F3": 99, "F4": 118, "F5": 96, "F6": 97,
         "F7": 98, "F8": 100, "F9": 101, "F10": 109, "F11": 103, "F12": 111,
     ]
@@ -35,12 +36,59 @@ enum ShortcutParser {
 }
 
 @MainActor
+private final class NativeMediaKeyDispatchQueue {
+    var onStatus: ((String) -> Void)?
+
+    private var accumulator = SystemMediaKeyBurstAccumulator()
+    private var completions: [[(Bool) -> Void]] = []
+    private var flushScheduled = false
+
+    func enqueue(_ action: SystemMediaKeyAction, onDispatch: @escaping (Bool) -> Void) {
+        let burstIndex = accumulator.append(action)
+        if completions.count <= burstIndex { completions.append([]) }
+        completions[burstIndex].append(onDispatch)
+
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.flush()
+        }
+    }
+
+    private func flush() {
+        flushScheduled = false
+        let bursts = accumulator.drain()
+        let callbacks = completions
+        completions.removeAll(keepingCapacity: true)
+
+        for (index, burst) in bursts.enumerated() {
+            let result = NativeMediaKeyPoster.post(burst.action, repeating: burst.count)
+            switch result {
+            case .posted:
+                callbacks[index].forEach { $0(true) }
+            case .permissionRequired:
+                onStatus?("Allow ShortDock under Privacy & Security → Accessibility to send media keys")
+                callbacks[index].forEach { $0(false) }
+            case .eventCreationFailed:
+                onStatus?("macOS could not create the system media key event")
+                callbacks[index].forEach { $0(false) }
+            }
+        }
+    }
+}
+
+@MainActor
 final class MacroRunner {
     var onStatus: ((String) -> Void)?
     var onShellRunningChanged: ((Bool) -> Void)?
 
     private let shellCommands = ShellCommandRunner()
+    private let nativeMediaKeys = NativeMediaKeyDispatchQueue()
     private var activeShellCommandID: UUID?
+
+    init() {
+        nativeMediaKeys.onStatus = { [weak self] message in self?.onStatus?(message) }
+    }
 
     deinit {
         shellCommands.cancelCurrent()
@@ -82,6 +130,8 @@ final class MacroRunner {
             up.post(tap: .cghidEventTap)
             onStatus?("Sent \(control.shortcut)")
             onDispatch(true)
+        case .systemMediaKey:
+            nativeMediaKeys.enqueue(control.systemMediaKey, onDispatch: onDispatch)
         case .launchApp:
             guard !control.appPath.isEmpty else {
                 onStatus?("Choose an application first")

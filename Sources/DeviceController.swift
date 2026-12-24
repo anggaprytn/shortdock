@@ -206,19 +206,20 @@ final class DeviceController: ObservableObject {
         _ bitmap: NSBitmapImageRep,
         to key: Int,
         sourceKind: LCDArtworkSourceKind,
+        updatesStatus: Bool = true,
         completion: (@MainActor (Bool) -> Void)? = nil
     ) -> Bool {
         guard (1...6).contains(key) else { return false }
         guard let activeDevice, let generation = activeOutputGeneration else {
-            status = "Connect the device before uploading an icon"
+            if updatesStatus { status = "Connect the device before uploading an icon" }
             return false
         }
         guard let data = makeDeviceJPEG(from: bitmap, sourceKind: sourceKind), data.count <= 65_535 else {
-            status = "Could not prepare a 64 × 64 JPEG for key \(key)"
+            if updatesStatus { status = "Could not prepare a 64 × 64 JPEG for key \(key)" }
             return false
         }
 
-        status = "Sending icon to key \(key)…"
+        if updatesStatus { status = "Sending icon to key \(key)…" }
         outputQueue.submit(Self.jpegReports(data, to: key), to: activeDevice, generation: generation) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -228,15 +229,15 @@ final class DeviceController: ObservableObject {
                 }
                 switch result {
                 case .success:
-                    self.status = "Icon sent to key \(key)"
+                    if updatesStatus { self.status = "Icon sent to key \(key)" }
                     completion?(true)
                 case .failure(.cancelled):
                     completion?(false)
                 case .failure(.invalidReport):
-                    self.status = "Invalid HID report for key \(key)"
+                    if updatesStatus { self.status = "Invalid HID report for key \(key)" }
                     completion?(false)
                 case .failure(.io(let code)):
-                    self.status = "Device write failed · \(Self.hex(code))"
+                    if updatesStatus { self.status = "Device write failed · \(Self.hex(code))" }
                     completion?(false)
                 }
             }
@@ -505,5 +506,13 @@ private func inputReportReceived(
     guard let context, result == kIOReturnSuccess, reportLength > 0 else { return }
     let controller = Unmanaged<DeviceController>.fromOpaque(context).takeUnretainedValue()
     let bytes = Array(UnsafeBufferPointer(start: report, count: Int(reportLength)))
-    DispatchQueue.main.async { controller.received(bytes) }
+    // The HID manager is scheduled on the main run loop in attach(). Dispatching
+    // every detent back onto that same queue creates an avoidable per-event
+    // backlog during fast turns, so deliver directly when the run-loop contract
+    // holds. Keep a safe hop for drivers that invoke the callback elsewhere.
+    if Thread.isMainThread {
+        MainActor.assumeIsolated { controller.received(bytes) }
+    } else {
+        DispatchQueue.main.async { @MainActor in controller.received(bytes) }
+    }
 }

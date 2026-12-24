@@ -14,6 +14,8 @@ swiftc \
   -target arm64-apple-macosx14.0 \
   -framework AppKit \
   -framework SwiftUI \
+  -framework CoreGraphics \
+  -framework CoreAudio \
   -framework IOKit \
   -framework CoreFoundation \
   -framework UniformTypeIdentifiers \

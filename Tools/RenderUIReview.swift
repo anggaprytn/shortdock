@@ -49,6 +49,20 @@ struct RenderUIReview {
         model.selectControl("button7")
         try render(MainView(model: model), width: 960, height: 680, appearance: .darkAqua, to: output.appendingPathComponent("small-dark-button-action.png"))
 
+        model.selectControl("knob2CW")
+        try render(
+            MainView(model: model),
+            width: 960,
+            height: 680,
+            appearance: .darkAqua,
+            to: output.appendingPathComponent("small-dark-rotary-preset.png")
+        )
+        if let feedback = SystemVolumeFeedbackRenderer.makeBitmap(
+            state: SystemVolumeFeedbackState(volumePercent: 64, isMuted: false)
+        ), let imageData = feedback.representation(using: .png, properties: [:]) {
+            try imageData.write(to: output.appendingPathComponent("volume-feedback-lcd.png"), options: .atomic)
+        }
+
         var shellProfile = profile
         shellProfile.setControl(ControlProfile(
             id: "key4",

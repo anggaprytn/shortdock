@@ -103,6 +103,9 @@ struct Stage2Checks {
         testLegacyControlDecoding()
         testThreePageProfileMigration()
         testPageSpecificAndGlobalControls()
+        testRotaryPresetsAndCustomization()
+        testNativeMediaKeyBursts()
+        testSystemVolumeFeedback()
         testPageTransitionSafety()
         testBlankLCDArtwork()
         testLiveTileFormattingAndState()
@@ -247,6 +250,162 @@ struct Stage2Checks {
         expect(starter.pageID(for: "knob1CW", action: .pageNavigation) == nil, "encoder events never trigger page navigation")
         var samePage = starter
         expect(!samePage.selectPage(samePage.activePageID), "selecting the active page is a no-op")
+    }
+
+    private static func testRotaryPresetsAndCustomization() {
+        let legacy = Data(#"{"name":"Legacy","brightness":40,"controls":{"knob1CCW":{"id":"knob1CCW","action":"shortcut","shortcut":"⌘←"},"knob1CW":{"id":"knob1CW","action":"shellCommand","shellCommand":"echo keep"}}}"#.utf8)
+        do {
+            var profile = try JSONDecoder().decode(PadProfile.self, from: legacy)
+            expect(profile.rotaryPreset(forKnob: 1) == .custom, "legacy rotary preset metadata defaults to Custom")
+            expect(profile.control("knob1CCW").shortcut == "⌘←", "preset migration preserves existing rotary shortcuts")
+            expect(profile.control("knob1CW").shellCommand == "echo keep", "preset migration preserves existing rotary shell commands")
+
+            profile.applyRotaryPreset(.spotify, toKnob: 1)
+            expect(profile.rotaryPreset(forKnob: 1) == .spotify, "Spotify preset selection persists on its knob")
+            expect(profile.control("knob1CCW").action == .systemMediaKey && profile.control("knob1CCW").systemMediaKey == .previousTrack, "Spotify CCW maps to previous track")
+            expect(profile.control("knob1Press").action == .systemMediaKey && profile.control("knob1Press").systemMediaKey == .playPause, "Spotify press maps to play and pause")
+            expect(profile.control("knob1CW").action == .systemMediaKey && profile.control("knob1CW").systemMediaKey == .nextTrack, "Spotify CW maps to next track")
+            expect(profile.control("knob1CW", pageID: "page1") == profile.control("knob1CW", pageID: "page3"), "rotary presets remain global across physical pages")
+
+            profile.applyRotaryPreset(.systemVolume, toKnob: 2)
+            expect(profile.control("knob2CCW").systemMediaKey == .volumeDown, "System Volume CCW maps to native volume down")
+            expect(profile.control("knob2Press").systemMediaKey == .toggleMute, "System Volume press maps to native mute toggle")
+            expect(profile.control("knob2CW").systemMediaKey == .volumeUp, "System Volume CW maps to native volume up")
+
+            profile.applyRotaryPreset(.workspaceNavigation, toKnob: 3)
+            expect(profile.control("knob3CCW").shortcut == "⌃←", "Workspace Navigation CCW uses previous desktop shortcut")
+            expect(profile.control("knob3Press").shortcut == "⌃↑", "Workspace Navigation press uses Mission Control shortcut")
+            expect(profile.control("knob3CW").shortcut == "⌃→", "Workspace Navigation CW uses next desktop shortcut")
+
+            let encoded = try JSONEncoder().encode(profile)
+            var roundTrip = try JSONDecoder().decode(PadProfile.self, from: encoded)
+            expect(roundTrip == profile, "all rotary preset mappings persist in a profile round trip")
+            expect(roundTrip.control("knob1CCW").systemMediaKey == .previousTrack, "new media key mappings persist")
+
+            var customized = roundTrip.control("knob2CW")
+            customized.action = .shortcut
+            customized.shortcut = "⌘+"
+            roundTrip.setControl(customized)
+            expect(roundTrip.rotaryPreset(forKnob: 2) == .custom, "editing an individual knob action switches its selector to Custom")
+            expect(roundTrip.control("knob2CCW").systemMediaKey == .volumeDown, "individual customization leaves other knob directions intact")
+
+            let beforeCustomSelection = roundTrip.control("knob2CCW")
+            roundTrip.applyRotaryPreset(.custom, toKnob: 2)
+            expect(roundTrip.control("knob2CCW") == beforeCustomSelection, "selecting Custom retains the current action mappings")
+
+            var recommended = PadProfile.starter()
+            recommended.applyRecommendedRotarySetup()
+            expect(recommended.rotaryPreset(forKnob: 1) == .spotify, "recommended setup assigns Spotify to Knob 1")
+            expect(recommended.rotaryPreset(forKnob: 2) == .systemVolume, "recommended setup assigns System Volume to Knob 2")
+            expect(recommended.rotaryPreset(forKnob: 3) == .workspaceNavigation, "recommended setup assigns Workspace Navigation to Knob 3")
+        } catch {
+            expect(false, "rotary presets migrate and persist: \(error)")
+        }
+    }
+
+    @MainActor
+    private static func testNativeMediaKeyBursts() {
+        let volumeUp = SystemMediaKeyEventDescriptor.eventPair(for: .volumeUp)
+        let volumeDown = SystemMediaKeyEventDescriptor.eventPair(for: .volumeDown)
+        let mute = SystemMediaKeyEventDescriptor.eventPair(for: .toggleMute)
+        let previous = SystemMediaKeyEventDescriptor.eventPair(for: .previousTrack)
+        expect(volumeUp.down.data1 == 0x0A00 && volumeUp.up.data1 == 0x0B00, "volume up encodes native key down and up edges")
+        expect(volumeDown.down.data1 == 0x10A00 && volumeDown.up.data1 == 0x10B00, "volume down encodes native key down and up edges")
+        expect(mute.down.keyCode == 7 && previous.down.keyCode == 18, "mute and Spotify use native media key codes")
+        expect(volumeUp.down.data2 == -1, "native media key event retains auxiliary event data")
+
+        let eventCreationStart = DispatchTime.now().uptimeNanoseconds
+        var createdEvents = 0
+        for _ in 0..<2_000 {
+            if SystemMediaKeyEventFactory.make(volumeUp.down) != nil { createdEvents += 1 }
+        }
+        let eventCreationNanoseconds = DispatchTime.now().uptimeNanoseconds - eventCreationStart
+        print(String(format: "Native media key event construction: 2,000 events in %.3f ms", Double(eventCreationNanoseconds) / 1_000_000))
+        expect(createdEvents == 2_000, "native media key events construct on the installed macOS runtime")
+
+        var accumulator = SystemMediaKeyBurstAccumulator()
+        accumulator.append(.volumeDown)
+        accumulator.append(.volumeDown)
+        accumulator.append(.volumeDown)
+        accumulator.append(.volumeUp)
+        accumulator.append(.volumeUp)
+        accumulator.append(.volumeDown)
+        let reversed = accumulator.drain()
+        expect(reversed == [
+            SystemMediaKeyBurst(action: .volumeDown, count: 3),
+            SystemMediaKeyBurst(action: .volumeUp, count: 2),
+            SystemMediaKeyBurst(action: .volumeDown, count: 1),
+        ], "rapid direction reversal keeps every volume detent in order")
+        expect(accumulator.drain().isEmpty, "native media burst queue drains without delayed replay")
+
+        var rapid = SystemMediaKeyBurstAccumulator()
+        let started = DispatchTime.now().uptimeNanoseconds
+        for index in 0..<10_000 {
+            rapid.append(index < 7_000 ? .volumeDown : .volumeUp)
+        }
+        let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - started
+        let measured = rapid.drain()
+        let elapsedMilliseconds = Double(elapsedNanoseconds) / 1_000_000
+        print(String(format: "Rotary burst accumulation: 10,000 detents in %.3f ms", elapsedMilliseconds))
+        expect(measured == [
+            SystemMediaKeyBurst(action: .volumeDown, count: 7_000),
+            SystemMediaKeyBurst(action: .volumeUp, count: 3_000),
+        ], "fast rotary bursts retain all 10,000 detents across a reversal")
+    }
+
+    @MainActor
+    private static func testSystemVolumeFeedback() {
+        let defaultConfiguration = SystemVolumeFeedbackConfiguration()
+        expect(defaultConfiguration.isEnabled && defaultConfiguration.targetKey == 3, "LCD volume feedback defaults to enabled on Key 3")
+        expect(SystemVolumeFeedbackConfiguration(targetKey: 9).targetKey == 6, "volume feedback target is clamped to a real LCD key")
+        let configured = SystemVolumeFeedbackConfiguration(isEnabled: false, targetKey: 5)
+        if let encoded = try? JSONEncoder().encode(configured),
+           let decoded = try? JSONDecoder().decode(SystemVolumeFeedbackConfiguration.self, from: encoded) {
+            expect(decoded == configured, "volume feedback target and disabled state persist")
+        } else {
+            expect(false, "volume feedback configuration encodes and decodes")
+        }
+        var profile = PadProfile.starter()
+        profile.systemVolumeFeedback = configured
+        let restoredProfile = (try? JSONDecoder().decode(PadProfile.self, from: JSONEncoder().encode(profile)))
+        expect(restoredProfile?.systemVolumeFeedback == configured, "LCD feedback target persists with the profile")
+
+        var session = SystemVolumeFeedbackSession(
+            slot: LCDArtworkSlot(profileID: "Work", pageID: "page1", keyID: "key3"),
+            generation: 4,
+            interactionUptime: 10
+        )
+        expect(session.expiresAtUptime == 12, "LCD feedback begins with a two second dismissal deadline")
+        session.recordInteraction(at: 11.5)
+        expect(session.expiresAtUptime == 13.5 && !session.hasExpired(at: 13.4), "each volume interaction resets the dismissal timer")
+        expect(session.hasExpired(at: 13.5), "LCD feedback expires at the reset deadline")
+        expect(session.slot != LCDArtworkSlot(profileID: "Work", pageID: "page2", keyID: "key3"), "volume feedback remains isolated to its physical page")
+
+        expect(SystemVolumeFeedbackReader.percent(from: 0) == 0, "Core Audio zero scalar maps to zero percent")
+        expect(SystemVolumeFeedbackReader.percent(from: 1) == 100, "Core Audio full scalar maps to one hundred percent")
+        expect(SystemVolumeFeedbackReader.percent(from: 1.5) == 100, "Core Audio values are clamped for LCD output")
+        expect(SystemVolumeFeedbackReader.percent(from: .nan) == nil, "invalid Core Audio values are treated as unavailable")
+
+        guard let normal = SystemVolumeFeedbackRenderer.makeBitmap(
+            state: SystemVolumeFeedbackState(volumePercent: 42, isMuted: false)
+        ), let muted = SystemVolumeFeedbackRenderer.makeBitmap(
+            state: SystemVolumeFeedbackState(volumePercent: 42, isMuted: true)
+        ), let normalFingerprint = UniversalLiveTileRenderer.fingerprint(of: normal),
+           let mutedFingerprint = UniversalLiveTileRenderer.fingerprint(of: muted) else {
+            expect(false, "volume feedback artwork renders normal and muted states")
+            return
+        }
+        expect(normalFingerprint != mutedFingerprint, "muted LCD feedback has a distinct presentation")
+        expectColor(normal, x: 0, y: 0, red: false, green: false, blue: false, "volume feedback background is pure black")
+        let updated = SystemVolumeFeedbackRenderer.makeBitmap(state: SystemVolumeFeedbackState(volumePercent: 56, isMuted: false))
+            .flatMap(UniversalLiveTileRenderer.fingerprint(of:))
+        expect(updated != normalFingerprint, "actual volume changes produce a refreshed LCD frame")
+        var actualState = SystemVolumeFeedbackState.unavailable
+        let readStartedAt = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<100 { actualState = SystemVolumeFeedbackReader.read() }
+        let readDuration = Double(DispatchTime.now().uptimeNanoseconds - readStartedAt) / 1_000_000
+        print(String(format: "Core Audio volume reads: 100 in %.3f ms", readDuration))
+        print("System volume read available: \(actualState.volumePercent != nil) · mute state available: \(actualState.isMuted != nil)")
     }
 
     private static func testPageTransitionSafety() {

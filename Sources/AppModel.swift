@@ -38,6 +38,11 @@ final class AppModel: ObservableObject {
     private var liveTileTestToken: LiveTileCancellationToken?
     private var liveTileTestGeneration: UInt64 = 0
     private var pageTransitions = LCDPageTransitionCoordinator()
+    private var systemVolumeFeedbackSession: SystemVolumeFeedbackSession?
+    private var systemVolumeFeedbackTask: Task<Void, Never>?
+    private var systemVolumeFeedbackGeneration: UInt64 = 0
+    private var systemVolumeFeedbackState = SystemVolumeFeedbackState.unavailable
+    private var deferredSystemVolumeFeedbackRestore: LCDArtworkSlot?
     private var radarBenchmarkTask: Task<Void, Never>?
     private var radarBenchmarkSlot: LCDArtworkSlot?
     private var radarBenchmarkShouldRestoreArtwork = true
@@ -89,8 +94,17 @@ final class AppModel: ObservableObject {
                 profileID: self.profile.id,
                 pageID: self.profile.activePageID
             ) { return }
+            let eventProfileID = self.profile.id
+            let eventPageID = self.profile.activePageID
+            let showsVolumeFeedback = Self.isSystemVolumeFeedbackAction(id: id, control: control)
             self.runner.run(control) { [weak self] dispatched in
-                guard dispatched, let self, let radarSlot, let visibleRadarFrame,
+                guard dispatched, let self else { return }
+                if showsVolumeFeedback,
+                   self.profile.id == eventProfileID,
+                   self.profile.activePageID == eventPageID {
+                    self.showSystemVolumeFeedback(profileID: eventProfileID, pageID: eventPageID)
+                }
+                guard let radarSlot, let visibleRadarFrame,
                       self.profile.id == radarSlot.profileID,
                       self.profile.activePageID == radarSlot.pageID else { return }
                 self.agentRadar.acknowledgeVisibleActionable(in: visibleRadarFrame)
@@ -103,6 +117,7 @@ final class AppModel: ObservableObject {
         }
         device.onDisconnected = { [weak self] in
             guard let self else { return }
+            self.cancelSystemVolumeFeedback(restoreUnderlying: false)
             self.pageTransitions.disconnect()
             self.displayedRadarFrames.removeAll()
             self.displayedLiveTileArtwork.removeAll()
@@ -223,6 +238,26 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func applyRotaryPreset(_ preset: RotaryPreset, toKnob knob: Int) {
+        guard (1...3).contains(knob) else { return }
+        profile.applyRotaryPreset(preset, toKnob: knob)
+        persist()
+        activity = preset == .custom ? "Knob \(knob) is set to Custom" : "Applied \(preset.title) to Knob \(knob)"
+    }
+
+    func applyRecommendedRotarySetup() {
+        profile.applyRecommendedRotarySetup()
+        persist()
+        activity = "Applied recommended rotary setup"
+    }
+
+    func setSystemVolumeFeedback(_ configuration: SystemVolumeFeedbackConfiguration) {
+        guard profile.systemVolumeFeedback != configuration else { return }
+        profile.systemVolumeFeedback = configuration
+        persist()
+        cancelSystemVolumeFeedback(restoreUnderlying: true)
+    }
+
     func artworkSlot(for controlID: String) -> LCDArtworkSlot? {
         guard PadPage.isLCDKey(controlID) else { return nil }
         return LCDArtworkSlot(profileID: profile.id, pageID: profile.activePageID, keyID: controlID)
@@ -324,6 +359,10 @@ final class AppModel: ObservableObject {
               pageTransitions.isReady(for: slot),
               let key = Int(slot.keyID.dropFirst(3)) else {
             radarBenchmarkStatus = "Connect the N3 and enable Agent Radar on an LCD key first"
+            return
+        }
+        guard systemVolumeFeedbackSession?.slot != slot else {
+            radarBenchmarkStatus = "LCD volume feedback is active on this key"
             return
         }
         let profileID = slot.profileID
@@ -432,6 +471,7 @@ final class AppModel: ObservableObject {
 
     func setActivePage(_ pageID: String) {
         guard profile.selectPage(pageID) else { return }
+        cancelSystemVolumeFeedback(restoreUnderlying: false)
         cancelCustomLiveTileTest()
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         selectedControlID = "key1"
@@ -449,6 +489,7 @@ final class AppModel: ObservableObject {
 
     private func movePage(by offset: Int) {
         guard profile.movePage(by: offset) else { return }
+        cancelSystemVolumeFeedback(restoreUnderlying: false)
         cancelCustomLiveTileTest()
         persist()
         configureLiveTileMonitoring()
@@ -468,6 +509,7 @@ final class AppModel: ObservableObject {
     }
 
     func createProfile(named name: String = "Profile") {
+        cancelSystemVolumeFeedback(restoreUnderlying: false)
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         cancelCustomLiveTileTest()
         profile = profiles.create(named: name)
@@ -484,6 +526,7 @@ final class AppModel: ObservableObject {
 
     func loadProfile(_ name: String) {
         guard let loaded = profiles.load(named: name) else { return }
+        cancelSystemVolumeFeedback(restoreUnderlying: false)
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         cancelCustomLiveTileTest()
         profile = loaded
@@ -577,21 +620,29 @@ final class AppModel: ObservableObject {
         var radarSlots: [LCDArtworkSlot: AgentRadarFrame] = [:]
         var liveTileSlots: [LCDArtworkSlot: Data] = [:]
         var images: [LCDArtworkUpload] = []
+        var volumeFeedbackSlotIncluded: LCDArtworkSlot?
         for key in 1...6 {
             let id = "key\(key)"
+            let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
+            if let session = systemVolumeFeedbackSession,
+               session.slot == slot,
+               let bitmap = SystemVolumeFeedbackRenderer.makeBitmap(state: systemVolumeFeedbackState) {
+                images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .systemVolumeFeedback))
+                volumeFeedbackSlotIncluded = slot
+                continue
+            }
             let control = profile.control(id, pageID: pageID)
             if let sourceKey = liveTileSourceKey(for: control) {
                 let state = liveTileStates[sourceKey] ?? .unavailable
                 if let bitmap = liveTileArtwork(state, control: control),
                    let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) {
                     images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .liveTile))
-                    liveTileSlots[LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)] = fingerprint
+                    liveTileSlots[slot] = fingerprint
                     continue
                 }
             }
             if control.display == .agentRadar, !radarFrame.isEmpty {
                 if let bitmap = AgentRadarRenderer.makeBitmap(frame: radarFrame) {
-                    let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
                     images.append(LCDArtworkUpload(key: key, bitmap: bitmap, sourceKind: .agentRadar))
                     radarSlots[slot] = radarFrame
                     continue
@@ -607,6 +658,7 @@ final class AppModel: ObservableObject {
             activity = "Could not prepare all six keys for page \(page.name)"
             return
         }
+        let includedVolumeFeedbackSlot = volumeFeedbackSlotIncluded
 
         let queued = device.uploadArtworkBatch(images, operationVersion: transition.version) { [weak self] succeeded in
             guard let self, self.pageTransitions.finish(transition, succeeded: succeeded) else { return }
@@ -615,6 +667,11 @@ final class AppModel: ObservableObject {
                 self.displayedRadarFrames.merge(radarSlots) { _, new in new }
                 self.displayedLiveTileArtwork.merge(liveTileSlots) { _, new in new }
                 self.activity = "Synced page \(page.name) · HID writes accepted"
+                self.reconcileSystemVolumeFeedbackAfterPageSync(
+                    profileID: profileID,
+                    pageID: pageID,
+                    includedSlot: includedVolumeFeedbackSlot
+                )
                 self.uploadRadarOverlayIfNeeded(self.currentRadarFrame)
                 self.uploadLiveTileArtworkIfNeeded()
             } else {
@@ -639,6 +696,11 @@ final class AppModel: ObservableObject {
     private func uploadArt(for key: Int, pageID: String) {
         let id = "key\(key)"
         guard profile.pages.contains(where: { $0.id == pageID }) else { return }
+        let slot = LCDArtworkSlot(profileID: profile.id, pageID: pageID, keyID: id)
+        if systemVolumeFeedbackSession?.slot == slot {
+            uploadSystemVolumeFeedbackArtwork(for: slot)
+            return
+        }
         let profileID = profile.id
         let control = profile.control(id, pageID: pageID)
         let title = control.title.isEmpty ? "Key \(key)" : control.title
@@ -676,6 +738,7 @@ final class AppModel: ObservableObject {
         for key in 1...6 {
             let id = "key\(key)"
             guard let slot = radarSlot(for: id) else { continue }
+            if systemVolumeFeedbackSession?.slot == slot { continue }
             if radarBenchmarkRunning && radarBenchmarkSlot == slot { continue }
             if frame.isEmpty {
                 guard displayedRadarFrames.removeValue(forKey: slot) != nil else { continue }
@@ -703,12 +766,13 @@ final class AppModel: ObservableObject {
         let pageID = profile.activePageID
         for key in 1...6 {
             let id = "key\(key)"
+            let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
+            if systemVolumeFeedbackSession?.slot == slot { continue }
             let control = profile.control(id, pageID: pageID)
             guard let sourceKey = liveTileSourceKey(for: control) else { continue }
             let state = liveTileStates[sourceKey] ?? .unavailable
             guard let bitmap = liveTileArtwork(state, control: control),
                   let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) else { continue }
-            let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
             guard displayedLiveTileArtwork[slot] != fingerprint else { continue }
             if device.uploadArtwork(bitmap, to: key, sourceKind: .liveTile, completion: { [weak self] succeeded in
                 guard let self, self.profile.id == profileID, self.profile.activePageID == pageID else { return }
@@ -716,6 +780,185 @@ final class AppModel: ObservableObject {
             }) {
                 displayedLiveTileArtwork[slot] = fingerprint
             }
+        }
+    }
+
+    private func showSystemVolumeFeedback(profileID: String, pageID: String) {
+        let configuration = profile.systemVolumeFeedback
+        guard configuration.isEnabled,
+              profile.id == profileID,
+              profile.activePageID == pageID,
+              (1...6).contains(configuration.targetKey),
+              device.isConnected else { return }
+
+        let slot = LCDArtworkSlot(
+            profileID: profileID,
+            pageID: pageID,
+            keyID: "key\(configuration.targetKey)"
+        )
+        if radarBenchmarkSlot == slot { cancelRadarAnimationBenchmark(restoreArtwork: false) }
+        let now = ProcessInfo.processInfo.systemUptime
+        if var session = systemVolumeFeedbackSession, session.slot == slot {
+            session.recordInteraction(at: now)
+            systemVolumeFeedbackSession = session
+        } else {
+            if systemVolumeFeedbackSession != nil {
+                cancelSystemVolumeFeedback(restoreUnderlying: true)
+            }
+            systemVolumeFeedbackGeneration &+= 1
+            systemVolumeFeedbackSession = SystemVolumeFeedbackSession(
+                slot: slot,
+                generation: systemVolumeFeedbackGeneration,
+                interactionUptime: now
+            )
+            systemVolumeFeedbackState = SystemVolumeFeedbackReader.read()
+            uploadSystemVolumeFeedbackArtwork(for: slot)
+        }
+
+        guard systemVolumeFeedbackTask == nil,
+              let session = systemVolumeFeedbackSession else { return }
+        let generation = session.generation
+        systemVolumeFeedbackTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let interval: UInt64 = self?.systemVolumeFeedbackState.volumePercent == nil
+                        ? 100_000_000
+                        : 33_000_000
+                    try await Task.sleep(nanoseconds: interval)
+                } catch {
+                    return
+                }
+                guard let self,
+                      let current = self.systemVolumeFeedbackSession,
+                      current.generation == generation else { return }
+                guard self.device.isConnected else {
+                    self.cancelSystemVolumeFeedback(restoreUnderlying: false)
+                    return
+                }
+                if current.hasExpired(at: ProcessInfo.processInfo.systemUptime) {
+                    self.finishSystemVolumeFeedback(generation: generation)
+                    return
+                }
+
+                let state = SystemVolumeFeedbackReader.read()
+                if state != self.systemVolumeFeedbackState {
+                    self.systemVolumeFeedbackState = state
+                    self.uploadSystemVolumeFeedbackArtwork(for: current.slot)
+                }
+            }
+        }
+    }
+
+    private func uploadSystemVolumeFeedbackArtwork(for slot: LCDArtworkSlot) {
+        guard systemVolumeFeedbackSession?.slot == slot,
+              device.isConnected,
+              profile.id == slot.profileID,
+              profile.activePageID == slot.pageID,
+              pageTransitions.isReady(for: slot),
+              let key = Int(slot.keyID.dropFirst(3)),
+              let bitmap = SystemVolumeFeedbackRenderer.makeBitmap(state: systemVolumeFeedbackState) else { return }
+        _ = device.uploadArtwork(
+            bitmap,
+            to: key,
+            sourceKind: .systemVolumeFeedback,
+            updatesStatus: false
+        )
+    }
+
+    private func finishSystemVolumeFeedback(generation: UInt64) {
+        guard let session = systemVolumeFeedbackSession,
+              session.generation == generation else { return }
+        systemVolumeFeedbackGeneration &+= 1
+        systemVolumeFeedbackTask = nil
+        systemVolumeFeedbackSession = nil
+        systemVolumeFeedbackState = .unavailable
+        restoreUnderlyingArtwork(for: session.slot)
+    }
+
+    private func cancelSystemVolumeFeedback(restoreUnderlying: Bool) {
+        let previous = systemVolumeFeedbackSession
+        systemVolumeFeedbackGeneration &+= 1
+        systemVolumeFeedbackTask?.cancel()
+        systemVolumeFeedbackTask = nil
+        systemVolumeFeedbackSession = nil
+        systemVolumeFeedbackState = .unavailable
+        if restoreUnderlying, let previous {
+            restoreUnderlyingArtwork(for: previous.slot)
+        } else if !restoreUnderlying {
+            deferredSystemVolumeFeedbackRestore = nil
+        }
+    }
+
+    private func reconcileSystemVolumeFeedbackAfterPageSync(
+        profileID: String,
+        pageID: String,
+        includedSlot: LCDArtworkSlot?
+    ) {
+        if let session = systemVolumeFeedbackSession,
+           session.slot.profileID == profileID,
+           session.slot.pageID == pageID {
+            uploadSystemVolumeFeedbackArtwork(for: session.slot)
+            return
+        }
+
+        let slotToRestore = includedSlot ?? deferredSystemVolumeFeedbackRestore
+        guard let slotToRestore,
+              slotToRestore.profileID == profileID,
+              slotToRestore.pageID == pageID else { return }
+        deferredSystemVolumeFeedbackRestore = nil
+        restoreUnderlyingArtwork(for: slotToRestore)
+    }
+
+    private func restoreUnderlyingArtwork(for slot: LCDArtworkSlot) {
+        guard profile.id == slot.profileID,
+              profile.activePageID == slot.pageID,
+              let key = Int(slot.keyID.dropFirst(3)),
+              (1...6).contains(key) else {
+            if deferredSystemVolumeFeedbackRestore == slot { deferredSystemVolumeFeedbackRestore = nil }
+            return
+        }
+        guard device.isConnected else { return }
+        guard pageTransitions.isReady(for: slot) else {
+            deferredSystemVolumeFeedbackRestore = slot
+            return
+        }
+
+        let control = profile.control(slot.keyID, pageID: slot.pageID)
+        if let sourceKey = liveTileSourceKey(for: control),
+           let bitmap = liveTileArtwork(liveTileStates[sourceKey] ?? .unavailable, control: control),
+           let fingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap) {
+            displayedRadarFrames.removeValue(forKey: slot)
+            displayedLiveTileArtwork[slot] = fingerprint
+            _ = device.uploadArtwork(bitmap, to: key, sourceKind: .liveTile, updatesStatus: false)
+            deferredSystemVolumeFeedbackRestore = nil
+            return
+        }
+
+        if control.display == .agentRadar, !currentRadarFrame.isEmpty,
+           let bitmap = AgentRadarRenderer.makeBitmap(frame: currentRadarFrame) {
+            displayedLiveTileArtwork.removeValue(forKey: slot)
+            displayedRadarFrames[slot] = currentRadarFrame
+            _ = device.uploadArtwork(bitmap, to: key, sourceKind: .agentRadar, updatesStatus: false)
+            deferredSystemVolumeFeedbackRestore = nil
+            return
+        }
+
+        displayedLiveTileArtwork.removeValue(forKey: slot)
+        displayedRadarFrames.removeValue(forKey: slot)
+        if let bitmap = baseArtwork(for: key, pageID: slot.pageID) ?? KeyArtRenderer.makeBlankBitmap() {
+            _ = device.uploadArtwork(bitmap, to: key, sourceKind: .configured, updatesStatus: false)
+            deferredSystemVolumeFeedbackRestore = nil
+        }
+    }
+
+    private static func isSystemVolumeFeedbackAction(id: String, control: ControlProfile) -> Bool {
+        guard ["knob2CCW", "knob2Press", "knob2CW"].contains(id),
+              control.action == .systemMediaKey else { return false }
+        switch control.systemMediaKey {
+        case .volumeDown, .toggleMute, .volumeUp:
+            return true
+        case .previousTrack, .playPause, .nextTrack:
+            return false
         }
     }
 

@@ -12,6 +12,8 @@ swiftc \
   -target "${HOST_ARCH}-apple-macosx14.0" \
   -framework AppKit \
   -framework Combine \
+  -framework CoreGraphics \
+  -framework CoreAudio \
   "$ROOT_DIR/Sources/Models.swift" \
   "$ROOT_DIR/Sources/AgentRadar.swift" \
   "$ROOT_DIR/Sources/LCDPageTransition.swift" \
@@ -19,6 +21,8 @@ swiftc \
   "$ROOT_DIR/Sources/LiveTiles.swift" \
   "$ROOT_DIR/Sources/SystemStats.swift" \
   "$ROOT_DIR/Sources/HIDInputParser.swift" \
+  "$ROOT_DIR/Sources/SystemMediaKeys.swift" \
+  "$ROOT_DIR/Sources/SystemVolumeFeedback.swift" \
   "$ROOT_DIR/Sources/KeyArtRenderer.swift" \
   "$ROOT_DIR/Sources/ShellCommandRunner.swift" \
   "$ROOT_DIR/Tests/Stage2Checks.swift" \
