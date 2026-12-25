@@ -43,11 +43,46 @@ struct CoolifyRadarSnapshot: Equatable, Sendable {
     func visualState(now: Date = Date()) -> CoolifyRadarVisualState {
         if unacknowledgedFailureCount > 0 { return .failed(unacknowledgedFailureCount) }
         if activeDeploymentCount > 0 { return .deploying(activeDeploymentCount) }
-        if let recentSuccessUntil, recentSuccessUntil > now { return .success }
         if health == .unavailable { return .unavailable }
         if health == .stale { return .stale }
         if unknownDeploymentCount > 0 { return .unknown }
+        if let recentSuccessUntil, recentSuccessUntil > now { return .success }
         return .idle
+    }
+}
+
+enum CoolifyGlobalDeploymentOverlayArbiter {
+    static func overlaySnapshot(
+        enabled: Bool,
+        configuredConnectionCount: Int,
+        snapshots: [CoolifyRadarSnapshot],
+        now: Date = Date()
+    ) -> CoolifyRadarSnapshot? {
+        guard enabled,
+              configuredConnectionCount > 0,
+              snapshots.count == configuredConnectionCount,
+              snapshots.allSatisfy({ $0.health == .fresh }) else { return nil }
+
+        let activeCount = snapshots.reduce(0) { $0 + $1.activeDeploymentCount }
+        let failureCount = snapshots.reduce(0) { $0 + $1.unacknowledgedFailureCount }
+        let unknownCount = snapshots.reduce(0) { $0 + $1.unknownDeploymentCount }
+        let latestSuccess = snapshots.compactMap(\.recentSuccessUntil)
+            .filter { $0 > now }
+            .max()
+        let confirmedSuccess = unknownCount == 0 ? latestSuccess : nil
+        guard failureCount > 0 || activeCount > 0 || unknownCount > 0 || confirmedSuccess != nil else { return nil }
+        return CoolifyRadarSnapshot(
+            activeDeploymentCount: activeCount,
+            unacknowledgedFailureCount: failureCount,
+            unknownDeploymentCount: unknownCount,
+            recentSuccessUntil: confirmedSuccess,
+            lastSuccessfulSync: snapshots.compactMap(\.lastSuccessfulSync).min(),
+            health: .fresh
+        )
+    }
+
+    static func targetsKey(_ key: Int, enabled: Bool, targetKey: Int) -> Bool {
+        enabled && (1...6).contains(key) && key == targetKey
     }
 }
 
@@ -110,6 +145,7 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
     var baselineAt: Date?
     var deployments: [String: CoolifyTrackedDeployment] = [:]
     var recentSuccessUntil: Date?
+    var recentSuccessDeploymentID: String?
     var lastSuccessfulSync: Date?
 
     func snapshot(health: ExternalConnectionHealth) -> CoolifyRadarSnapshot {
@@ -125,7 +161,11 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
         )
     }
 
-    mutating func apply(_ observations: [CoolifyDeploymentObservation], at date: Date = Date()) {
+    mutating func apply(
+        _ observations: [CoolifyDeploymentObservation],
+        at date: Date = Date(),
+        successFeedbackDurationSeconds: TimeInterval = 5
+    ) {
         var unique: [String: CoolifyDeploymentObservation] = [:]
         for observation in observations where !observation.deploymentID.isEmpty {
             unique[observation.deploymentID] = observation
@@ -146,6 +186,7 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
             baselineEstablished = true
             baselineAt = date
             recentSuccessUntil = nil
+            recentSuccessDeploymentID = nil
             lastSuccessfulSync = date
             pruneTerminalHistory()
             return
@@ -153,6 +194,22 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
 
         for observation in unique.values {
             if let previous = deployments[observation.deploymentID] {
+                if previous.lifecycle == .succeeded && observation.lifecycle != .succeeded {
+                    if recentSuccessDeploymentID == observation.deploymentID {
+                        recentSuccessUntil = nil
+                        recentSuccessDeploymentID = nil
+                    }
+                    deployments[observation.deploymentID] = CoolifyTrackedDeployment(
+                        id: observation.deploymentID,
+                        applicationUUID: observation.applicationUUID ?? previous.applicationUUID,
+                        lifecycle: observation.lifecycle,
+                        failureAcknowledged: false,
+                        createdAt: observation.createdAt ?? previous.createdAt,
+                        lastObservedAt: date,
+                        terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil
+                    )
+                    continue
+                }
                 guard previous.lifecycle.isActive || previous.lifecycle == .unknown else { continue }
                 guard previous.lifecycle != observation.lifecycle else {
                     deployments[observation.deploymentID]?.applicationUUID = observation.applicationUUID ?? previous.applicationUUID
@@ -174,7 +231,8 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
                     terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil
                 )
                 if observation.lifecycle == .succeeded && isNotificationWorthy {
-                    recentSuccessUntil = date.addingTimeInterval(5)
+                    recentSuccessUntil = date.addingTimeInterval(max(0, successFeedbackDurationSeconds))
+                    recentSuccessDeploymentID = observation.deploymentID
                 }
             } else {
                 let predatesBaseline = observation.createdAt.map { $0 <= (baselineAt ?? date) } ?? true
@@ -188,7 +246,8 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
                     terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil
                 )
                 if observation.lifecycle == .succeeded && !predatesBaseline {
-                    recentSuccessUntil = date.addingTimeInterval(5)
+                    recentSuccessUntil = date.addingTimeInterval(max(0, successFeedbackDurationSeconds))
+                    recentSuccessDeploymentID = observation.deploymentID
                 }
             }
         }
@@ -642,6 +701,7 @@ final class CoolifyConnectionMonitor {
     private let discoveryInterval: TimeInterval
     private let historyInterval: TimeInterval
     private let historyRequestSpacing: TimeInterval
+    private var successFeedbackDurationSeconds: TimeInterval
     private var state: CoolifyPersistedConnectionState
     private var cachedApplicationUUIDs: [String]?
     private var activePollingTask: Task<Void, Never>?
@@ -672,7 +732,8 @@ final class CoolifyConnectionMonitor {
         activePollingInterval: TimeInterval? = nil,
         discoveryInterval: TimeInterval = CoolifyConnectionMonitor.applicationDiscoveryRefreshInterval,
         historyInterval: TimeInterval = CoolifyConnectionMonitor.historicalReconciliationInterval,
-        historyRequestSpacing: TimeInterval = 0.1
+        historyRequestSpacing: TimeInterval = 0.1,
+        successFeedbackDurationSeconds: TimeInterval = 5
     ) throws {
         self.configuration = configuration
         self.stateStore = stateStore
@@ -682,6 +743,7 @@ final class CoolifyConnectionMonitor {
         self.discoveryInterval = max(0.1, discoveryInterval)
         self.historyInterval = max(0.1, historyInterval)
         self.historyRequestSpacing = max(0, historyRequestSpacing)
+        self.successFeedbackDurationSeconds = min(60, max(1, successFeedbackDurationSeconds))
         state = try stateStore.load(connectionID: configuration.id)
         let health: ExternalConnectionHealth = state.lastSuccessfulSync == nil ? .unavailable : .stale
         snapshot = state.snapshot(health: health)
@@ -710,6 +772,10 @@ final class CoolifyConnectionMonitor {
             let health: ExternalConnectionHealth = state.lastSuccessfulSync == nil ? .unavailable : .stale
             publish(health: health, message: "Polling paused while the device is disconnected", lastPollMilliseconds: summary.lastPollMilliseconds)
         }
+    }
+
+    func setSuccessFeedbackDuration(_ durationSeconds: TimeInterval) {
+        successFeedbackDurationSeconds = min(60, max(1, durationSeconds))
     }
 
     private func startActivePollingLoop() {
@@ -783,7 +849,7 @@ final class CoolifyConnectionMonitor {
                 )
                 guard ownsActiveTask(taskID) else { return }
                 terminalLookupCursor = observation.nextTerminalLookupCursor ?? 0
-                state.apply(observation.deployments)
+                state.apply(observation.deployments, successFeedbackDurationSeconds: successFeedbackDurationSeconds)
                 let statePersisted = persistState()
                 activeFailureCount = 0
                 pollCount += 1
@@ -867,7 +933,7 @@ final class CoolifyConnectionMonitor {
                 )
                     .reconcileHistory(applicationUUIDs: applicationUUIDs, token: token)
                 guard ownsHistoryTask(taskID) else { return }
-                state.apply(observation.deployments)
+                state.apply(observation.deployments, successFeedbackDurationSeconds: successFeedbackDurationSeconds)
                 let statePersisted = persistState()
                 historyFailureCount = 0
                 historyCoverageIncompleteApplicationCount = observation.incompleteApplicationUUIDs.count
@@ -877,6 +943,7 @@ final class CoolifyConnectionMonitor {
                     message: statusMessage(statePersisted: statePersisted),
                     lastPollMilliseconds: observation.durationMilliseconds
                 )
+                scheduleSuccessExpiry()
             } catch is CancellationError {
                 return
             } catch {

@@ -16,9 +16,8 @@ Native macOS. Local-first. Open source.
 
 ## Awareness
 
-- Agent Radar session monitoring through the local Herdr Core event stream.
-- Daily AI token usage through Tokscale, plus live CPU, memory, storage, and network telemetry.
-- Coolify deployment state, lifecycle changes, and failures.
+- Follow agent activity, AI usage, and system and network signals from the control surface.
+- Keep Coolify deployment awareness available across pages without switching the active page.
 
 ## Execution
 
@@ -27,12 +26,13 @@ Native macOS. Local-first. Open source.
 
 ## Feedback
 
-- Adaptive LCD artwork for agent activity, telemetry, Spotify, deployments, and custom command-powered Live Tiles.
-- Transient track-change artwork and system-volume feedback, plus deployment lifecycle notifications.
+- Analog Clock and Calendar Dial display local macOS time and date on an LCD key.
+- Contextual deployment and control overlays restore the latest configured artwork when feedback ends.
+- Show agent activity, telemetry, Spotify, and custom Live Tiles as adaptive LCD artwork.
 
 ## Control
 
-- Configure each control's action and display independently.
+- Configure each key's **Action** and **Display** independently on every page.
 - Use native macOS integration and direct USB HID communication.
 - Keep profiles and settings local, export portable backups, and store external API credentials in macOS Keychain.
 
@@ -61,7 +61,7 @@ ShortDock is a native Swift app using AppKit, SwiftUI, Core Audio, and IOKit HID
 - [Coolify polling, lifecycle detection, and API limitations](docs/coolify-deployment-radar.md)
 - [Device protocol and hardware notes](docs/PROTOCOL.md)
 - [Source provenance](docs/PROVENANCE.md)
-- [v0.2.0 release readiness](docs/release-readiness-v0.2.0.md)
+- [v0.3.0 release notes](https://github.com/anggaprytn/shortdock/releases/tag/v0.3.0)
 - [MIT License](LICENSE)
 
 Protocol research references: [mirajazz](https://github.com/4ndv/mirajazz), [OpenDeck AKP03 / Mirabox N3](https://github.com/4ndv/opendeck-akp03), and [AJAZZ AKP03 protocol notes](https://github.com/Aiacos/ajazz-control-center/blob/develop/docs/protocols/streamdeck/akp03.md). Contributions are welcome; run `zsh ./Tools/verify-stage2.sh` before submitting code changes.

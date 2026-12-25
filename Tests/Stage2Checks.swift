@@ -266,6 +266,9 @@ struct Stage2Checks {
         testSpotifyPlaybackScripts()
         testAnalogClockSelectionAndMinuteSchedule()
         testAnalogClockArtworkAndJPEGFixtures()
+        testCalendarDialSelectionAndMidnightSchedule()
+        testCalendarDialArtworkAndJPEGFixtures()
+        testGlobalCoolifyDeploymentOverlayConfigurationAndArbitration()
         testSpotifyNowPlayingArtwork()
         if ProcessInfo.processInfo.environment["SHORTDOCK_SPOTIFY_LIVE_VALIDATION"] == "1" {
             testSpotifyLiveProviderAndOutputFrames()
@@ -1148,6 +1151,63 @@ struct Stage2Checks {
             let stoppedAt = scheduleTransport.requests.count
             try await Task.sleep(nanoseconds: 150_000_000)
             expect(scheduleTransport.requests.count == stoppedAt, "all Coolify schedules stop on disconnect without background requests")
+
+            let expiryRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ShortDock-Coolify-Success-Expiry-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: expiryRoot) }
+            let expiryCreatedAt = Date()
+            var expiryState = CoolifyPersistedConnectionState()
+            expiryState.apply([], at: expiryCreatedAt.addingTimeInterval(-60))
+            expiryState.apply([
+                CoolifyDeploymentObservation(
+                    deploymentID: "history-success",
+                    applicationUUID: "app-1",
+                    lifecycle: .unknown,
+                    createdAt: expiryCreatedAt
+                )
+            ], at: expiryCreatedAt)
+            let expiryStore = CoolifyStateStore(rootURL: expiryRoot)
+            do {
+                try expiryStore.save(expiryState, connectionID: connection.id)
+            } catch {
+                expect(false, "seed a persisted unknown Coolify outcome for the success-expiry fixture: \(error)")
+            }
+            let expiryDate = ISO8601DateFormatter().string(from: expiryCreatedAt)
+            let expiryTransport = FixtureExternalRequestTransport()
+            expiryTransport.set("/api/v1/resources", json: #"[{"uuid":"app-1","name":"API","type":"application"}]"#)
+            expiryTransport.set("/api/v1/deployments", json: "[]")
+            expiryTransport.set(
+                "/api/v1/deployments/applications/app-1",
+                json: #"{"count":1,"deployments":[{"deployment_uuid":"history-success","application_id":"10","status":"finished","created_at":"\#(expiryDate)"}]}"#
+            )
+            let expiryMonitor = try CoolifyConnectionMonitor(
+                configuration: connection,
+                stateStore: expiryStore,
+                credentialStore: credentials,
+                transport: expiryTransport,
+                activePollingInterval: 5,
+                discoveryInterval: 5,
+                historyInterval: 5,
+                historyRequestSpacing: 0,
+                successFeedbackDurationSeconds: 1
+            )
+            var historySuccessDisplayedAt: TimeInterval?
+            var historySuccessExpired = false
+            expiryMonitor.onStateChange = { snapshot, _ in
+                let visualState = snapshot.visualState()
+                if visualState == .success && historySuccessDisplayedAt == nil {
+                    historySuccessDisplayedAt = ProcessInfo.processInfo.systemUptime
+                } else if historySuccessDisplayedAt != nil && visualState == .idle {
+                    historySuccessExpired = true
+                }
+            }
+            let expiryStarted = ProcessInfo.processInfo.systemUptime
+            expiryMonitor.setEnabled(true)
+            while !historySuccessExpired && ProcessInfo.processInfo.systemUptime - expiryStarted < 3 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            expiryMonitor.setEnabled(false)
+            expect(historySuccessDisplayedAt != nil, "historical reconciliation displays a verified success event")
+            expect(historySuccessExpired, "historical reconciliation schedules success expiry without waiting for another Coolify poll")
             print(String(format: "Coolify schedule fixture latency: active %.1f ms; historical %.1f ms; peak concurrent GETs %d", activeDetectionMilliseconds, historicalDetectionMilliseconds, scheduleTransport.maximumConcurrentRequests))
             let measuredCPUStart = processCPUTime()
             let renderStart = ProcessInfo.processInfo.systemUptime
@@ -1557,6 +1617,344 @@ struct Stage2Checks {
             "Analog Clock artwork follows the selected local timezone"
         )
         print("Analog Clock visual fixtures: six canonical 64 × 64 PNGs and device JPEGs saved to \(outputDirectory.path)")
+    }
+
+    @MainActor
+    private static func testCalendarDialSelectionAndMidnightSchedule() {
+        expect(DisplayKind.allCases.contains(.calendarDial), "Calendar Dial appears in the unified Display selector")
+        expect(DisplayKind.calendarDial.title == "Calendar Dial", "Calendar Dial selector label is concise")
+        expect(LiveTileSourceKey.calendarDial.dataSource == nil, "Calendar Dial uses no polling provider")
+
+        let configured = ControlProfile(
+            id: "key6",
+            action: .shellCommand,
+            shellCommand: "printf independent",
+            display: .calendarDial
+        )
+        let decoded = try? JSONDecoder().decode(ControlProfile.self, from: JSONEncoder().encode(configured))
+        expect(
+            decoded?.action == .shellCommand
+                && decoded?.shellCommand == "printf independent"
+                && decoded?.display == .calendarDial,
+            "Calendar Dial and its control action persist independently"
+        )
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let date = utc.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 12))!
+        let parts = CalendarDialArtworkRenderer.dateParts(for: date, calendar: utc, locale: Locale(identifier: "en_US_POSIX"))
+        expect(parts.dayNumber == "25", "Calendar Dial uses the date in its supplied local calendar")
+        expect(parts.mondayFirstWeekdayIndex == 4, "Calendar Dial weekday markers are ordered Monday through Sunday")
+        expect(parts.caption == "fri · dec", "Calendar Dial caption uses a lowercase short weekday and month")
+        expect(abs(CalendarDialMidnightTicker.intervalUntilNextMidnight(after: date, calendar: utc) - 43_200) < 0.001,
+               "Calendar Dial schedules at the next local midnight")
+
+        var losAngeles = Calendar(identifier: .gregorian)
+        losAngeles.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let springForwardStart = losAngeles.date(from: DateComponents(year: 2025, month: 3, day: 9, hour: 0))!
+        expect(abs(CalendarDialMidnightTicker.intervalUntilNextMidnight(after: springForwardStart, calendar: losAngeles) - 23 * 3_600) < 0.001,
+               "Calendar Dial midnight scheduling follows the local DST day length")
+
+        let ticker = CalendarDialMidnightTicker()
+        var refreshCount = 0
+        ticker.onDateChanged = { refreshCount += 1 }
+        ticker.setEnabled(true)
+        expect(refreshCount == 1, "enabling a visible Calendar Dial refreshes immediately")
+        ticker.refreshImmediately()
+        expect(refreshCount == 2, "date, timezone, activation, and wake changes can refresh an enabled Calendar Dial")
+        ticker.setEnabled(false)
+        ticker.refreshImmediately()
+        expect(refreshCount == 2 && !ticker.isEnabled, "inactive Calendar Dial stops and ignores refresh requests")
+    }
+
+    private static func testCalendarDialArtworkAndJPEGFixtures() {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let sampleDate = utc.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 12))!
+        let outputDirectory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHORTDOCK_CALENDAR_DIAL_OUTPUT"]
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("ShortDock-Calendar-Dial-Review", isDirectory: true).path,
+            isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        } catch {
+            expect(false, "create the Calendar Dial native artwork review folder: \(error)")
+            return
+        }
+
+        guard let bitmap = CalendarDialArtworkRenderer.makeBitmap(
+            at: sampleDate,
+            calendar: utc,
+            locale: Locale(identifier: "en_US_POSIX")
+        ) else {
+            expect(false, "render Calendar Dial at native resolution")
+            return
+        }
+        expect(bitmap.pixelsWide == 64 && bitmap.pixelsHigh == 64, "Calendar Dial uses native 64 × 64 LCD pixels")
+        expectBlackPixel(bitmap, x: 0, y: 0, named: "Calendar Dial background")
+        expectBlackPixel(bitmap, x: 63, y: 63, named: "Calendar Dial opposite corner")
+
+        let weekdayCenters = [6, 15, 23, 32, 41, 49, 58]
+        for (index, x) in weekdayCenters.enumerated() {
+            var brightest = 0.0
+            var closestGrayDistance = Double.greatestFiniteMagnitude
+            for offsetX in -1...1 {
+                for offsetY in -1...1 {
+                    guard let color = bitmap.colorAt(x: x + offsetX, y: 8 + offsetY)?.usingColorSpace(.deviceRGB) else { continue }
+                    brightest = max(brightest, min(color.redComponent, min(color.greenComponent, color.blueComponent)))
+                    if abs(color.redComponent - color.greenComponent) < 0.04,
+                       abs(color.greenComponent - color.blueComponent) < 0.04 {
+                        closestGrayDistance = min(closestGrayDistance, abs(color.redComponent - 68.0 / 255.0))
+                    }
+                }
+            }
+            if index == 4 {
+                expect(brightest > 0.94,
+                       "Friday marker is white")
+            } else {
+                expect(closestGrayDistance < 0.04,
+                       "weekday marker \(index + 1) uses #444444")
+            }
+        }
+
+        var dateInk = 0
+        var captionInk = 0
+        for y in 18..<45 {
+            for x in 9..<55 {
+                if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), color.redComponent > 0.76 { dateInk += 1 }
+            }
+        }
+        for y in 49..<60 {
+            for x in 8..<56 {
+                if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), color.redComponent > 0.76 { captionInk += 1 }
+            }
+        }
+        expect(dateInk > 35, "Calendar Dial date number is large and centered")
+        expect(captionInk > 12, "Calendar Dial weekday and month caption is visible beneath the date")
+
+        guard let png = bitmap.representation(using: .png, properties: [:]),
+              let jpeg = LCDArtworkPipeline.makeDeviceJPEG(from: bitmap),
+              let decodedJPEG = NSBitmapImageRep(data: jpeg) else {
+            expect(false, "encode Calendar Dial through the canonical LCD JPEG pipeline")
+            return
+        }
+        expect(decodedJPEG.pixelsWide == 64 && decodedJPEG.pixelsHigh == 64, "Calendar Dial device JPEG remains 64 × 64")
+        expectN3DeviceOrientation(bitmap, named: "Calendar Dial")
+        do {
+            try png.write(to: outputDirectory.appendingPathComponent("calendar-dial-fri-dec-25.png"), options: .atomic)
+            try jpeg.write(to: outputDirectory.appendingPathComponent("calendar-dial-fri-dec-25-device.jpg"), options: .atomic)
+        } catch {
+            expect(false, "write Calendar Dial native review fixtures: \(error)")
+        }
+
+        let nextDay = utc.date(from: DateComponents(year: 2026, month: 12, day: 26, hour: 12))!
+        let nextDateBitmap = CalendarDialArtworkRenderer.makeBitmap(at: nextDay, calendar: utc, locale: Locale(identifier: "en_US_POSIX"))
+        if let nextDateBitmap,
+           let originalFingerprint = UniversalLiveTileRenderer.fingerprint(of: bitmap),
+           let nextFingerprint = UniversalLiveTileRenderer.fingerprint(of: nextDateBitmap) {
+            expect(nextFingerprint != originalFingerprint, "Calendar Dial renders the new local date after a midnight rollover")
+        } else {
+            expect(false, "Calendar Dial renders the new local date after a midnight rollover")
+        }
+    }
+
+    private static func testGlobalCoolifyDeploymentOverlayConfigurationAndArbitration() {
+        let defaults = GlobalCoolifyDeploymentOverlayConfiguration.defaults
+        expect(defaults.isEnabled, "global Coolify deployment overlay is enabled by default")
+        expect(defaults.targetKey == 6, "global Coolify deployment overlay defaults to Key 6")
+        expect(defaults.successDurationSeconds == 5, "global Coolify success feedback defaults to five seconds")
+        let clamped = GlobalCoolifyDeploymentOverlayConfiguration(targetKey: 8, successDurationSeconds: 0)
+        expect(clamped.targetKey == 6 && clamped.successDurationSeconds == 1, "overlay settings stay within valid LCD key and duration ranges")
+
+        let legacyArchive = Data("{\"schemaVersion\":1,\"connections\":[]}".utf8)
+        let migratedArchive = try? JSONDecoder().decode(ExternalConnectionArchive.self, from: legacyArchive)
+        expect(migratedArchive?.globalDeploymentOverlay == .defaults, "existing Coolify connection settings receive the global overlay defaults")
+        let configuredArchive = ExternalConnectionArchive(
+            connections: [ExternalConnectionConfiguration(id: "overlay", instanceURL: "https://coolify.example")],
+            globalDeploymentOverlay: GlobalCoolifyDeploymentOverlayConfiguration(targetKey: 4, successDurationSeconds: 9)
+        )
+        let roundTrip = try? JSONDecoder().decode(ExternalConnectionArchive.self, from: JSONEncoder().encode(configuredArchive))
+        expect(roundTrip == configuredArchive, "global overlay options persist beside shared Coolify connections")
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func snapshot(
+            active: Int = 0,
+            failed: Int = 0,
+            unknown: Int = 0,
+            successUntil: Date? = nil,
+            health: ExternalConnectionHealth = .fresh
+        ) -> CoolifyRadarSnapshot {
+            CoolifyRadarSnapshot(
+                activeDeploymentCount: active,
+                unacknowledgedFailureCount: failed,
+                unknownDeploymentCount: unknown,
+                recentSuccessUntil: successUntil,
+                lastSuccessfulSync: now,
+                health: health
+            )
+        }
+        func overlay(
+            _ snapshots: [CoolifyRadarSnapshot],
+            enabled: Bool = true,
+            at date: Date = now
+        ) -> CoolifyRadarSnapshot? {
+            CoolifyGlobalDeploymentOverlayArbiter.overlaySnapshot(
+                enabled: enabled,
+                configuredConnectionCount: snapshots.count,
+                snapshots: snapshots,
+                now: date
+            )
+        }
+
+        let successUntil = now.addingTimeInterval(5)
+        expect(overlay([snapshot(successUntil: successUntil)])?.visualState(now: now) == .success,
+               "confirmed success shows the existing green artwork during its feedback window")
+        expect(overlay([snapshot(active: 2, successUntil: successUntil)])?.visualState(now: now) == .deploying(2),
+               "active deployments take priority over concurrent success feedback")
+        expect(overlay([snapshot(active: 2, failed: 1, successUntil: successUntil)])?.visualState(now: now) == .failed(1),
+               "unresolved failures take priority over active and successful deployments")
+        expect(overlay([snapshot(unknown: 1, successUntil: successUntil)])?.visualState(now: now) == .unknown,
+               "unknown deployment state never becomes green success feedback")
+        expect(snapshot(unknown: 1, successUntil: successUntil).visualState(now: now) == .unknown,
+               "the dedicated Coolify display never renders an unrelated unknown state as success")
+        expect(overlay([snapshot(active: 1, successUntil: successUntil)])?.visualState(now: now) == .deploying(1),
+               "active deployment takes priority over a concurrent verified success")
+        expect(overlay([snapshot(successUntil: now)]) == nil, "expired success feedback restores the underlying display")
+        expect(overlay([snapshot(failed: 1, successUntil: successUntil)])?.visualState(now: now.addingTimeInterval(2)) == .failed(1),
+               "success remains recorded while an unresolved failure temporarily suppresses it")
+        expect(overlay([snapshot(successUntil: successUntil)], at: now.addingTimeInterval(2))?.visualState(now: now.addingTimeInterval(2)) == .success,
+               "a success suppressed by a higher-priority failure reappears if it is still within its lifetime")
+        expect(overlay([snapshot(active: 1, successUntil: successUntil)], at: now.addingTimeInterval(2))?.visualState(now: now.addingTimeInterval(2)) == .deploying(1),
+               "an active deployment suppresses success while it remains active")
+        expect(overlay([snapshot(successUntil: successUntil)], at: now.addingTimeInterval(3))?.visualState(now: now.addingTimeInterval(3)) == .success,
+               "success becomes visible when an active deployment ends before success expiry")
+        expect(overlay([snapshot(successUntil: successUntil)], at: now.addingTimeInterval(6)) == nil,
+               "an expired suppressed success is not replayed after a higher-priority overlay disappears")
+        expect(overlay([snapshot(active: 1, successUntil: successUntil)], at: now.addingTimeInterval(6))?.visualState(now: now.addingTimeInterval(6)) == .deploying(1),
+               "active state remains visible after a suppressed success expires")
+        expect(overlay([snapshot(successUntil: successUntil)], at: now.addingTimeInterval(6)) == nil,
+               "removing an active overlay after success expiry restores underlying artwork")
+        expect(overlay([snapshot(active: 1, health: .stale)]) == nil, "monitoring outages do not imply deployment completion or override artwork")
+        expect(overlay([snapshot(failed: 1, health: .unavailable)]) == nil, "disconnected Coolify does not override the underlying display")
+        expect(overlay([snapshot(active: 1)], enabled: false) == nil, "disabling the global overlay restores the underlying display")
+        expect(CoolifyGlobalDeploymentOverlayArbiter.overlaySnapshot(
+            enabled: true, configuredConnectionCount: 2, snapshots: [snapshot(active: 1)], now: now
+        ) == nil, "a missing connection monitor cannot be treated as successful or complete")
+
+        var profile = PadProfile.starter(named: "Global Overlay")
+        for page in profile.visiblePages {
+            var calendarKey = profile.control("key6", pageID: page.id)
+            calendarKey.display = .calendarDial
+            calendarKey.action = .shellCommand
+            calendarKey.shellCommand = "printf \(page.id)"
+            profile.setControl(calendarKey, pageID: page.id)
+            let targetSlot = LCDArtworkSlot(profileID: profile.id, pageID: page.id, keyID: "key6")
+            let otherSlot = LCDArtworkSlot(profileID: profile.id, pageID: page.id, keyID: "key5")
+            expect(profile.control("key6", pageID: page.id).display == .calendarDial
+                && profile.control("key6", pageID: page.id).action == .shellCommand,
+                   "Calendar Dial remains the independent underlying display on \(page.name)")
+            expect(CoolifyGlobalDeploymentOverlayArbiter.targetsKey(
+                Int(targetSlot.keyID.dropFirst(3)) ?? 0, enabled: true, targetKey: 6
+            ), "global deployment overlay targets Key 6 on \(page.name)")
+            expect(!CoolifyGlobalDeploymentOverlayArbiter.targetsKey(
+                Int(otherSlot.keyID.dropFirst(3)) ?? 0, enabled: true, targetKey: 6
+            ), "global deployment overlay leaves other keys alone on \(page.name)")
+            let displayDate = CalendarDialArtworkRenderer.makeBitmap(
+                at: now,
+                calendar: .current,
+                locale: Locale(identifier: "en_US_POSIX")
+            )
+            let latestUnderlyingDate = CalendarDialArtworkRenderer.makeBitmap(
+                at: now.addingTimeInterval(86_400),
+                calendar: .current,
+                locale: Locale(identifier: "en_US_POSIX")
+            )
+            expect(overlay([snapshot(successUntil: successUntil)], at: now.addingTimeInterval(6)) == nil,
+                   "expired Coolify feedback yields the underlying Calendar Dial on \(page.name)")
+            expect(displayDate?.pixelsWide == 64 && latestUnderlyingDate?.pixelsWide == 64
+                && latestUnderlyingDate?.pixelsHigh == 64,
+                   "Calendar Dial restores a fresh native-resolution date on \(page.name)")
+            if let displayDate, let latestUnderlyingDate,
+               let displayedFingerprint = UniversalLiveTileRenderer.fingerprint(of: displayDate),
+               let restoredFingerprint = UniversalLiveTileRenderer.fingerprint(of: latestUnderlyingDate) {
+                expect(displayedFingerprint != restoredFingerprint,
+                       "Calendar Dial restoration uses the latest date instead of the earlier frame on \(page.name)")
+            } else {
+                expect(false, "Calendar Dial restoration uses the latest date instead of the earlier frame on \(page.name)")
+            }
+        }
+
+        var state = CoolifyPersistedConnectionState()
+        let beganAt = now.addingTimeInterval(-10)
+        state.apply([
+            CoolifyDeploymentObservation(deploymentID: "successful", applicationUUID: nil, lifecycle: .running, createdAt: beganAt)
+        ], at: beganAt)
+        state.apply([
+            CoolifyDeploymentObservation(deploymentID: "successful", applicationUUID: nil, lifecycle: .succeeded, createdAt: beganAt)
+        ], at: now, successFeedbackDurationSeconds: 9)
+        expect(state.recentSuccessUntil == now.addingTimeInterval(9), "configured success duration reaches the existing Coolify state")
+        expect(state.recentSuccessDeploymentID == "successful", "success feedback remains associated with its confirmed deployment")
+        let restoredSuccessState = try? JSONDecoder().decode(CoolifyPersistedConnectionState.self, from: JSONEncoder().encode(state))
+        expect(restoredSuccessState?.recentSuccessDeploymentID == "successful", "success feedback identity survives persistence")
+        state.apply([
+            CoolifyDeploymentObservation(deploymentID: "successful", applicationUUID: nil, lifecycle: .succeeded, createdAt: beganAt)
+        ], at: now.addingTimeInterval(2), successFeedbackDurationSeconds: 9)
+        expect(state.recentSuccessUntil == now.addingTimeInterval(9), "repeated success observations do not extend the feedback lifetime")
+        var legacyState = CoolifyPersistedConnectionState()
+        legacyState.baselineEstablished = true
+        legacyState.recentSuccessUntil = now.addingTimeInterval(5)
+        let decodedLegacyState = try? JSONDecoder().decode(CoolifyPersistedConnectionState.self, from: JSONEncoder().encode(legacyState))
+        expect(decodedLegacyState?.recentSuccessDeploymentID == nil, "older persisted Coolify state remains readable without a success identity")
+        state.apply([
+            CoolifyDeploymentObservation(deploymentID: "unknown-next", applicationUUID: nil, lifecycle: .unknown, createdAt: now)
+        ], at: now.addingTimeInterval(1))
+        expect(state.recentSuccessUntil == now.addingTimeInterval(9), "an unrelated unknown outcome does not erase a verified success event")
+        expect(overlay([state.snapshot(health: .fresh)], at: now.addingTimeInterval(1))?.visualState(now: now.addingTimeInterval(1)) == .unknown,
+               "an unrelated unknown outcome suppresses success only at presentation time")
+        var unknownOnlyState = CoolifyPersistedConnectionState()
+        unknownOnlyState.apply([], at: now)
+        unknownOnlyState.apply([
+            CoolifyDeploymentObservation(deploymentID: "unknown-only", applicationUUID: nil, lifecycle: .unknown, createdAt: now.addingTimeInterval(1))
+        ], at: now.addingTimeInterval(1))
+        expect(unknownOnlyState.recentSuccessUntil == nil,
+               "an unknown deployment outcome never creates a success feedback event")
+
+        var failureState = CoolifyPersistedConnectionState()
+        failureState.apply([], at: now)
+        failureState.apply([
+            CoolifyDeploymentObservation(deploymentID: "success-with-failure", applicationUUID: nil, lifecycle: .running, createdAt: now.addingTimeInterval(1))
+        ], at: now.addingTimeInterval(1))
+        failureState.apply([
+            CoolifyDeploymentObservation(deploymentID: "success-with-failure", applicationUUID: nil, lifecycle: .succeeded, createdAt: now.addingTimeInterval(1))
+        ], at: now.addingTimeInterval(2))
+        let successExpiry = now.addingTimeInterval(7)
+        failureState.apply([
+            CoolifyDeploymentObservation(deploymentID: "unrelated-failure", applicationUUID: nil, lifecycle: .failed, createdAt: now.addingTimeInterval(3))
+        ], at: now.addingTimeInterval(3))
+        expect(failureState.recentSuccessUntil == successExpiry,
+               "an unrelated failed deployment does not invalidate a separately verified success")
+        expect(overlay([failureState.snapshot(health: .fresh)])?.visualState(now: now) == .failed(1),
+               "a concurrent failure suppresses success without deleting the success event")
+        failureState.acknowledgeFailures(at: now.addingTimeInterval(4))
+        expect(overlay([failureState.snapshot(health: .fresh)], at: now.addingTimeInterval(4))?.visualState(now: now.addingTimeInterval(4)) == .success,
+               "a verified success becomes visible when a concurrent failure is acknowledged before expiry")
+        expect(overlay([failureState.snapshot(health: .fresh)], at: now.addingTimeInterval(7)) == nil,
+               "acknowledging a failure after success expiry does not replay the success event")
+
+        var correctedState = CoolifyPersistedConnectionState()
+        correctedState.apply([], at: now)
+        correctedState.apply([
+            CoolifyDeploymentObservation(deploymentID: "corrected", applicationUUID: nil, lifecycle: .running, createdAt: now.addingTimeInterval(1))
+        ], at: now.addingTimeInterval(1))
+        correctedState.apply([
+            CoolifyDeploymentObservation(deploymentID: "corrected", applicationUUID: nil, lifecycle: .succeeded, createdAt: now.addingTimeInterval(1))
+        ], at: now.addingTimeInterval(2))
+        correctedState.apply([
+            CoolifyDeploymentObservation(deploymentID: "corrected", applicationUUID: nil, lifecycle: .failed, createdAt: now.addingTimeInterval(1))
+        ], at: now.addingTimeInterval(3))
+        expect(correctedState.recentSuccessUntil == nil && correctedState.recentSuccessDeploymentID == nil,
+               "explicit correction of the same deployment removes its success feedback")
+        expect(correctedState.snapshot(health: .fresh).unacknowledgedFailureCount == 1,
+               "corrected success becomes an unresolved failure")
     }
 
     private static func expectClockMarkers(

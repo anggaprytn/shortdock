@@ -117,6 +117,7 @@ enum LiveTileSourceKey: Hashable {
     case spotifyNowPlaying
     case coolify(String)
     case analogClock
+    case calendarDial
 
     var interval: TimeInterval {
         switch self {
@@ -127,6 +128,7 @@ enum LiveTileSourceKey: Hashable {
         case .spotifyNowPlaying: return SpotifyNowPlayingProvider.refreshInterval
         case .coolify: return TimeInterval(ExternalConnectionConfiguration.defaultPollingIntervalSeconds)
         case .analogClock: return 60
+        case .calendarDial: return 86_400
         }
     }
 
@@ -139,6 +141,7 @@ enum LiveTileSourceKey: Hashable {
         case .spotifyNowPlaying: return SpotifyNowPlayingDataSource()
         case .coolify: return nil
         case .analogClock: return nil
+        case .calendarDial: return nil
         }
     }
 

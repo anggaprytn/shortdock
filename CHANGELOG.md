@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 · Contextual Intelligence — 2026-12-26
+
+- Add native Analog Clock and Calendar Dial artwork using the local macOS time, date, and timezone.
+- Add global Coolify deployment awareness across pages, with failure and active-state priority, configurable success feedback, and automatic restoration of the latest configured artwork.
+- Keep each LCD key's Action independent from its Display, including when deployment feedback is acknowledged.
+
 ## 0.2.0 · Ambient Intelligence — 2026-12-25
 
 - Add three-page profiles with independent action and display configuration, rotary controls, and versioned LCD synchronization.

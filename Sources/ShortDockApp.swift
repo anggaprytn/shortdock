@@ -276,7 +276,7 @@ struct MainView: View {
             }
             .sheet(isPresented: $showingConnections) {
                 ExternalConnectionsView(model: model)
-                    .frame(width: 640, height: 500)
+                    .frame(width: 640, height: 610)
             }
             .help("Manage authenticated Live Tile connections")
 
@@ -709,6 +709,19 @@ struct MainView: View {
                 Text("Uses the current system time and local timezone.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            case .calendarDial:
+                HStack(alignment: .top, spacing: 10) {
+                    if let image = model.liveTilePreview(for: selected) {
+                        Image(nsImage: image)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 64, height: 64)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    Text("Uses the current local date and timezone. It refreshes at midnight and when the system date or timezone changes.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -1717,6 +1730,37 @@ private struct ExternalConnectionsView: View {
                     .buttonStyle(.bordered)
             }
 
+            GroupBox("Global deployment overlay") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Enabled", isOn: Binding(
+                        get: { model.globalCoolifyDeploymentOverlay.isEnabled },
+                        set: { enabled in updateGlobalOverlay { $0.isEnabled = enabled } }
+                    ))
+                    HStack(spacing: 16) {
+                        Picker("Target LCD key", selection: Binding(
+                            get: { model.globalCoolifyDeploymentOverlay.targetKey },
+                            set: { key in updateGlobalOverlay { $0.targetKey = key } }
+                        )) {
+                            ForEach(1...6, id: \.self) { key in Text("Key \(key)").tag(key) }
+                        }
+                        .fixedSize()
+                        Stepper(
+                            "Success feedback · \(model.globalCoolifyDeploymentOverlay.successDurationSeconds) seconds",
+                            value: Binding(
+                                get: { model.globalCoolifyDeploymentOverlay.successDurationSeconds },
+                                set: { duration in updateGlobalOverlay { $0.successDurationSeconds = duration } }
+                            ),
+                            in: GlobalCoolifyDeploymentOverlayConfiguration.minimumSuccessDurationSeconds...GlobalCoolifyDeploymentOverlayConfiguration.maximumSuccessDurationSeconds
+                        )
+                        .fixedSize()
+                    }
+                    Text("Deployment status can temporarily replace the selected key on any page. The key keeps its configured action.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+
             if !model.externalConnections.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 7) {
@@ -1815,6 +1859,12 @@ private struct ExternalConnectionsView: View {
         token = ""
         statusMessage = nil
         statusIsError = false
+    }
+
+    private func updateGlobalOverlay(_ update: (inout GlobalCoolifyDeploymentOverlayConfiguration) -> Void) {
+        var configuration = model.globalCoolifyDeploymentOverlay
+        update(&configuration)
+        model.setGlobalCoolifyDeploymentOverlay(configuration)
     }
 
     private func load(_ connection: ExternalConnectionConfiguration) {

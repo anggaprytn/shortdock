@@ -59,21 +59,96 @@ struct ExternalConnectionConfiguration: Codable, Equatable, Identifiable, Sendab
     }
 }
 
+struct GlobalCoolifyDeploymentOverlayConfiguration: Codable, Equatable, Sendable {
+    static let defaultSuccessDurationSeconds = 5
+    static let minimumSuccessDurationSeconds = 1
+    static let maximumSuccessDurationSeconds = 60
+
+    var isEnabled: Bool
+    var targetKey: Int
+    var successDurationSeconds: Int
+
+    static var defaults: GlobalCoolifyDeploymentOverlayConfiguration {
+        GlobalCoolifyDeploymentOverlayConfiguration()
+    }
+
+    init(
+        isEnabled: Bool = true,
+        targetKey: Int = 6,
+        successDurationSeconds: Int = Self.defaultSuccessDurationSeconds
+    ) {
+        self.isEnabled = isEnabled
+        self.targetKey = min(6, max(1, targetKey))
+        self.successDurationSeconds = min(
+            Self.maximumSuccessDurationSeconds,
+            max(Self.minimumSuccessDurationSeconds, successDurationSeconds)
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled, targetKey, successDurationSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            isEnabled: try values.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true,
+            targetKey: try values.decodeIfPresent(Int.self, forKey: .targetKey) ?? 6,
+            successDurationSeconds: try values.decodeIfPresent(Int.self, forKey: .successDurationSeconds)
+                ?? Self.defaultSuccessDurationSeconds
+        )
+    }
+
+    func validate() throws {
+        guard (1...6).contains(targetKey),
+              (Self.minimumSuccessDurationSeconds...Self.maximumSuccessDurationSeconds).contains(successDurationSeconds) else {
+            throw ExternalConnectionError.invalidConfiguration
+        }
+    }
+}
+
 struct ExternalConnectionArchive: Codable, Equatable, Sendable {
     static let currentSchemaVersion = 1
 
     var schemaVersion: Int
     var connections: [ExternalConnectionConfiguration]
+    var globalDeploymentOverlay: GlobalCoolifyDeploymentOverlayConfiguration
 
-    init(connections: [ExternalConnectionConfiguration] = []) {
+    init(
+        connections: [ExternalConnectionConfiguration] = [],
+        globalDeploymentOverlay: GlobalCoolifyDeploymentOverlayConfiguration = .defaults
+    ) {
         schemaVersion = Self.currentSchemaVersion
         self.connections = connections
+        self.globalDeploymentOverlay = globalDeploymentOverlay
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, connections, globalDeploymentOverlay
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try values.decode(Int.self, forKey: .schemaVersion)
+        connections = try values.decode([ExternalConnectionConfiguration].self, forKey: .connections)
+        globalDeploymentOverlay = try values.decodeIfPresent(
+            GlobalCoolifyDeploymentOverlayConfiguration.self,
+            forKey: .globalDeploymentOverlay
+        ) ?? .defaults
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(schemaVersion, forKey: .schemaVersion)
+        try values.encode(connections, forKey: .connections)
+        try values.encode(globalDeploymentOverlay, forKey: .globalDeploymentOverlay)
     }
 
     func validate() throws {
         guard schemaVersion == Self.currentSchemaVersion else {
             throw ExternalConnectionError.invalidConfiguration
         }
+        try globalDeploymentOverlay.validate()
         var identifiers = Set<String>()
         for connection in connections {
             guard !connection.id.isEmpty,

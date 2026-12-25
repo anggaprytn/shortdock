@@ -24,6 +24,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var liveTileStates: [LiveTileSourceKey: LiveTileState] = [:]
     @Published private(set) var liveTilePreviews: [LiveTileSourceKey: NSImage] = [:]
     @Published private(set) var externalConnections: [ExternalConnectionConfiguration] = []
+    @Published private(set) var globalCoolifyDeploymentOverlay = GlobalCoolifyDeploymentOverlayConfiguration.defaults
     @Published private(set) var coolifyConnectionRuntime: [String: CoolifyConnectionRuntimeSummary] = [:]
     @Published private(set) var customLiveTileTestState: LiveTileConnectionTestState = .idle
     @Published private(set) var radarBenchmarkRunning = false
@@ -41,6 +42,7 @@ final class AppModel: ObservableObject {
     private let systemStatsRenderer = SystemStatsArtworkRenderer()
     private let networkLiveTileRenderer = NetworkLiveTileArtworkRenderer()
     private let analogClockTicker = AnalogClockMinuteTicker()
+    private let calendarDialTicker = CalendarDialMidnightTicker()
     private let selectedProfileDefaultsKey = "ShortDock.selectedProfileName"
     private var herdrMonitoringStarted = false
     private var currentRadarFrame = AgentRadarFrame.empty
@@ -48,6 +50,7 @@ final class AppModel: ObservableObject {
     private var liveTileMonitors: [LiveTileSourceKey: LiveTileMonitor] = [:]
     private var coolifyConnectionMonitors: [String: CoolifyConnectionMonitor] = [:]
     private var displayedLiveTileArtwork: [LCDArtworkSlot: Data] = [:]
+    private var displayedGlobalCoolifyOverlays: [LCDArtworkSlot: Data] = [:]
     private var liveTileTestToken: LiveTileCancellationToken?
     private var liveTileTestGeneration: UInt64 = 0
     private var pageTransitions = LCDPageTransitionCoordinator()
@@ -70,6 +73,7 @@ final class AppModel: ObservableObject {
     private var workspaceDidWakeObserver: NSObjectProtocol?
     private var systemClockObserver: NSObjectProtocol?
     private var systemTimeZoneObserver: NSObjectProtocol?
+    private var calendarDayObserver: NSObjectProtocol?
     private var backupInspection: PortableBackupInspection?
     private var configurationWritesBlocked = false
 
@@ -152,7 +156,9 @@ final class AppModel: ObservableObject {
         }
         if previewProfile == nil {
             do {
-                externalConnections = try externalConnectionStore.load().connections
+                let archive = try externalConnectionStore.load()
+                externalConnections = archive.connections
+                globalCoolifyDeploymentOverlay = archive.globalDeploymentOverlay
             } catch {
                 let message = "Saved Connections could not be read. Existing settings were left untouched. \(error.localizedDescription)"
                 configurationIssue = configurationIssue.map { "\($0) \(message)" } ?? message
@@ -175,7 +181,7 @@ final class AppModel: ObservableObject {
                 return
             }
             if PadPage.isLCDKey(id) {
-                self.acknowledgeCoolifyFailures(for: control, pageID: self.profile.activePageID)
+                self.acknowledgeCoolifyFailures(for: control, controlID: id, pageID: self.profile.activePageID)
             }
             self.device.recordActionTrace("Resolved \(id) → \(Self.actionDescription(control))")
             let radarSlot = self.radarSlot(for: id)
@@ -251,7 +257,9 @@ final class AppModel: ObservableObject {
             self.pageTransitions.disconnect()
             self.displayedRadarFrames.removeAll()
             self.displayedLiveTileArtwork.removeAll()
+            self.displayedGlobalCoolifyOverlays.removeAll()
             self.analogClockTicker.setEnabled(false)
+            self.calendarDialTicker.setEnabled(false)
             self.cancelCustomLiveTileTest()
             self.liveTileMonitors.values.forEach { $0.setEnabled(false) }
             self.liveTileMonitors.removeAll()
@@ -265,7 +273,9 @@ final class AppModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshInputPermissionStatus()
+                guard let self else { return }
+                self.refreshInputPermissionStatus()
+                self.calendarDialTicker.refreshImmediately()
             }
         }
         let workspaceCenter = NSWorkspace.shared.notificationCenter
@@ -279,6 +289,7 @@ final class AppModel: ObservableObject {
                 self.liveTileMonitors.values.forEach { $0.setEnabled(false) }
                 self.liveTileMonitors.removeAll()
                 self.analogClockTicker.setEnabled(false)
+                self.calendarDialTicker.setEnabled(false)
                 self.coolifyConnectionMonitors.values.forEach { $0.setEnabled(false) }
                 self.cancelSystemVolumeFeedback(restoreUnderlying: false)
                 self.cancelSpotifyRotaryFeedback(restoreUnderlying: false)
@@ -302,18 +313,36 @@ final class AppModel: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.analogClockTicker.refreshImmediately() }
+            Task { @MainActor [weak self] in
+                self?.analogClockTicker.refreshImmediately()
+                self?.calendarDialTicker.refreshImmediately()
+            }
         }
         systemTimeZoneObserver = NotificationCenter.default.addObserver(
             forName: .NSSystemTimeZoneDidChange,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.analogClockTicker.refreshImmediately() }
+            Task { @MainActor [weak self] in
+                self?.analogClockTicker.refreshImmediately()
+                self?.calendarDialTicker.refreshImmediately()
+            }
+        }
+        calendarDayObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.calendarDialTicker.refreshImmediately() }
         }
         analogClockTicker.onMinute = { [weak self] in
             guard let self else { return }
             self.refreshLiveTilePreview(for: .analogClock)
+            self.uploadLiveTileArtworkIfNeeded()
+        }
+        calendarDialTicker.onDateChanged = { [weak self] in
+            guard let self else { return }
+            self.refreshLiveTilePreview(for: .calendarDial)
             self.uploadLiveTileArtworkIfNeeded()
         }
         herdrProvider.onUpdate = { [weak self] update in
@@ -343,6 +372,7 @@ final class AppModel: ObservableObject {
         if let workspaceDidWakeObserver { workspaceCenter.removeObserver(workspaceDidWakeObserver) }
         if let systemClockObserver { NotificationCenter.default.removeObserver(systemClockObserver) }
         if let systemTimeZoneObserver { NotificationCenter.default.removeObserver(systemTimeZoneObserver) }
+        if let calendarDayObserver { NotificationCenter.default.removeObserver(calendarDayObserver) }
     }
 
     func refreshInputPermissionStatus() {
@@ -409,6 +439,8 @@ final class AppModel: ObservableObject {
             return .spotifyNowPlaying
         case .analogClock:
             return .analogClock
+        case .calendarDial:
+            return .calendarDial
         case .coolifyDeployments:
             guard let connectionID = control.coolifyConnectionID, !connectionID.isEmpty else { return nil }
             return .coolify(connectionID)
@@ -492,6 +524,27 @@ final class AppModel: ObservableObject {
         uploadLiveTileArtworkIfNeeded()
     }
 
+    func setGlobalCoolifyDeploymentOverlay(_ configuration: GlobalCoolifyDeploymentOverlayConfiguration) {
+        let normalized = GlobalCoolifyDeploymentOverlayConfiguration(
+            isEnabled: configuration.isEnabled,
+            targetKey: configuration.targetKey,
+            successDurationSeconds: configuration.successDurationSeconds
+        )
+        guard globalCoolifyDeploymentOverlay != normalized else { return }
+        let archive = ExternalConnectionArchive(
+            connections: externalConnections,
+            globalDeploymentOverlay: normalized
+        )
+        do {
+            try externalConnectionStore.save(archive)
+            globalCoolifyDeploymentOverlay = normalized
+            configureCoolifyConnectionMonitoring()
+            if device.isConnected { syncConfiguredImages() }
+        } catch {
+            configurationIssue = "Global Coolify deployment overlay settings were not saved. \(error.localizedDescription)"
+        }
+    }
+
     func coolifyConnectionStatusSummary(for connectionID: String) -> String {
         if let runtime = coolifyConnectionRuntime[connectionID] {
             let lastSync = runtime.lastSuccessfulSync.map(Self.shortDateTime) ?? "never"
@@ -556,7 +609,10 @@ final class AppModel: ObservableObject {
         var connections = externalConnections.filter { $0.id != connectionID }
         connections.append(configuration)
         connections.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        let archive = ExternalConnectionArchive(connections: connections)
+        let archive = ExternalConnectionArchive(
+            connections: connections,
+            globalDeploymentOverlay: globalCoolifyDeploymentOverlay
+        )
         try externalConnectionStore.save(archive)
         externalConnections = connections
         configureCoolifyConnectionMonitoring()
@@ -722,7 +778,7 @@ final class AppModel: ObservableObject {
     ) {
         let configuration = profile.spotifyRotaryFeedback
         guard configuration.isEnabled,
-              !hasCriticalCoolifyFailure(profile.control(slot.keyID, pageID: slot.pageID)) else { return }
+              !hasCriticalCoolifyFailure(profile.control(slot.keyID, pageID: slot.pageID), slot: slot) else { return }
 
         if radarBenchmarkSlot == slot { cancelRadarAnimationBenchmark(restoreArtwork: false) }
         spotifyRotaryFeedbackTask?.cancel()
@@ -748,7 +804,7 @@ final class AppModel: ObservableObject {
     private func uploadSpotifyRotaryFeedbackArtwork(for slot: LCDArtworkSlot) {
         guard let session = spotifyRotaryFeedbackSession,
               session.slot == slot,
-              !hasCriticalCoolifyFailure(profile.control(slot.keyID, pageID: slot.pageID)),
+              !hasCriticalCoolifyFailure(profile.control(slot.keyID, pageID: slot.pageID), slot: slot),
               systemVolumeFeedbackSession?.slot != slot,
               device.isConnected,
               profile.id == slot.profileID,
@@ -1351,10 +1407,13 @@ final class AppModel: ObservableObject {
         device.setLatestArtworkVersion(transition.version)
         displayedRadarFrames = displayedRadarFrames.filter { $0.key.profileID != profileID }
         displayedLiveTileArtwork = displayedLiveTileArtwork.filter { $0.key.profileID != profileID }
+        displayedGlobalCoolifyOverlays = displayedGlobalCoolifyOverlays.filter { $0.key.profileID != profileID }
         refreshRadarPresentationWithoutUpload()
         let radarFrame = currentRadarFrame
+        let globalOverlaySnapshot = activeGlobalCoolifyOverlaySnapshot()
         var radarSlots: [LCDArtworkSlot: AgentRadarFrame] = [:]
         var liveTileSlots: [LCDArtworkSlot: Data] = [:]
+        var globalOverlaySlots: [LCDArtworkSlot: Data] = [:]
         var images: [LCDArtworkUpload] = []
         var volumeFeedbackSlotIncluded: LCDArtworkSlot?
         var spotifyFeedbackSlotIncluded: LCDArtworkSlot?
@@ -1362,7 +1421,7 @@ final class AppModel: ObservableObject {
             let id = "key\(key)"
             let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
             let control = profile.control(id, pageID: pageID)
-            if hasCriticalCoolifyFailure(control) {
+            if hasCriticalCoolifyFailure(control, slot: slot) {
                 if systemVolumeFeedbackSession?.slot == slot { cancelSystemVolumeFeedback(restoreUnderlying: false) }
                 if spotifyRotaryFeedbackSession?.slot == slot { cancelSpotifyRotaryFeedback(restoreUnderlying: false) }
             }
@@ -1378,6 +1437,17 @@ final class AppModel: ObservableObject {
                let bitmap = SpotifyNowPlayingArtworkRenderer.render(session.snapshot) {
                 images.append(LCDArtworkUpload(key: key, bitmap: bitmap))
                 spotifyFeedbackSlotIncluded = slot
+                continue
+            }
+            if CoolifyGlobalDeploymentOverlayArbiter.targetsKey(
+                key,
+                enabled: globalCoolifyDeploymentOverlay.isEnabled,
+                targetKey: globalCoolifyDeploymentOverlay.targetKey
+            ), let globalOverlaySnapshot,
+               let bitmap = CoolifyDeploymentRadarRenderer.makeBitmap(snapshot: globalOverlaySnapshot),
+               let fingerprint = liveTileDisplayFingerprint(of: bitmap) {
+                images.append(LCDArtworkUpload(key: key, bitmap: bitmap))
+                globalOverlaySlots[slot] = fingerprint
                 continue
             }
             if let sourceKey = liveTileSourceKey(for: control) {
@@ -1422,6 +1492,7 @@ final class AppModel: ObservableObject {
             if succeeded {
                 self.displayedRadarFrames.merge(radarSlots) { _, new in new }
                 self.displayedLiveTileArtwork.merge(liveTileSlots) { _, new in new }
+                self.displayedGlobalCoolifyOverlays.merge(globalOverlaySlots) { _, new in new }
                 self.activity = "Synced page \(page.name) · HID writes accepted"
                 self.reconcileTransientArtworkAfterPageSync(
                     profileID: profileID,
@@ -1433,6 +1504,7 @@ final class AppModel: ObservableObject {
             } else {
                 self.displayedRadarFrames = self.displayedRadarFrames.filter { $0.key.profileID != profileID }
                 self.displayedLiveTileArtwork = self.displayedLiveTileArtwork.filter { $0.key.profileID != profileID }
+                self.displayedGlobalCoolifyOverlays = self.displayedGlobalCoolifyOverlays.filter { $0.key.profileID != profileID }
                 self.activity = "Page \(page.name) sync interrupted; LCD actions are paused until sync succeeds"
             }
         }
@@ -1494,9 +1566,34 @@ final class AppModel: ObservableObject {
     private func uploadRadarOverlayIfNeeded(_ frame: AgentRadarFrame) {
         guard device.isConnected,
               pageTransitions.isReady(profileID: profile.id, pageID: profile.activePageID) else { return }
+        let globalOverlaySnapshot = activeGlobalCoolifyOverlaySnapshot()
         for key in 1...6 {
             let id = "key\(key)"
             guard let slot = radarSlot(for: id) else { continue }
+            if CoolifyGlobalDeploymentOverlayArbiter.targetsKey(
+                key,
+                enabled: globalCoolifyDeploymentOverlay.isEnabled,
+                targetKey: globalCoolifyDeploymentOverlay.targetKey
+            ) {
+                if let globalOverlaySnapshot,
+                   let bitmap = CoolifyDeploymentRadarRenderer.makeBitmap(snapshot: globalOverlaySnapshot),
+                   let fingerprint = liveTileDisplayFingerprint(of: bitmap) {
+                    if globalOverlaySnapshot.unacknowledgedFailureCount > 0 {
+                        if systemVolumeFeedbackSession?.slot == slot { cancelSystemVolumeFeedback(restoreUnderlying: false) }
+                        if spotifyRotaryFeedbackSession?.slot == slot { cancelSpotifyRotaryFeedback(restoreUnderlying: false) }
+                    } else if systemVolumeFeedbackSession?.slot == slot || spotifyRotaryFeedbackSession?.slot == slot {
+                        continue
+                    }
+                    if displayedGlobalCoolifyOverlays[slot] != fingerprint {
+                        uploadGlobalCoolifyOverlay(bitmap, key: key, slot: slot, fingerprint: fingerprint)
+                    }
+                    continue
+                }
+                if displayedGlobalCoolifyOverlays.removeValue(forKey: slot) != nil {
+                    restoreUnderlyingArtwork(for: slot)
+                    continue
+                }
+            }
             if systemVolumeFeedbackSession?.slot == slot { continue }
             if spotifyRotaryFeedbackSession?.slot == slot { continue }
             if radarBenchmarkRunning && radarBenchmarkSlot == slot { continue }
@@ -1524,11 +1621,36 @@ final class AppModel: ObservableObject {
               pageTransitions.isReady(profileID: profile.id, pageID: profile.activePageID) else { return }
         let profileID = profile.id
         let pageID = profile.activePageID
+        let globalOverlaySnapshot = activeGlobalCoolifyOverlaySnapshot()
         for key in 1...6 {
             let id = "key\(key)"
             let slot = LCDArtworkSlot(profileID: profileID, pageID: pageID, keyID: id)
             let control = profile.control(id, pageID: pageID)
-            if hasCriticalCoolifyFailure(control) {
+            if CoolifyGlobalDeploymentOverlayArbiter.targetsKey(
+                key,
+                enabled: globalCoolifyDeploymentOverlay.isEnabled,
+                targetKey: globalCoolifyDeploymentOverlay.targetKey
+            ) {
+                if let globalOverlaySnapshot,
+                   let bitmap = CoolifyDeploymentRadarRenderer.makeBitmap(snapshot: globalOverlaySnapshot),
+                   let fingerprint = liveTileDisplayFingerprint(of: bitmap) {
+                    if globalOverlaySnapshot.unacknowledgedFailureCount > 0 {
+                        if systemVolumeFeedbackSession?.slot == slot { cancelSystemVolumeFeedback(restoreUnderlying: false) }
+                        if spotifyRotaryFeedbackSession?.slot == slot { cancelSpotifyRotaryFeedback(restoreUnderlying: false) }
+                    } else if systemVolumeFeedbackSession?.slot == slot || spotifyRotaryFeedbackSession?.slot == slot {
+                        continue
+                    }
+                    if displayedGlobalCoolifyOverlays[slot] != fingerprint {
+                        uploadGlobalCoolifyOverlay(bitmap, key: key, slot: slot, fingerprint: fingerprint)
+                    }
+                    continue
+                }
+                if displayedGlobalCoolifyOverlays.removeValue(forKey: slot) != nil {
+                    restoreUnderlyingArtwork(for: slot)
+                    continue
+                }
+            }
+            if hasCriticalCoolifyFailure(control, slot: slot) {
                 if systemVolumeFeedbackSession?.slot == slot { cancelSystemVolumeFeedback(restoreUnderlying: false) }
                 if spotifyRotaryFeedbackSession?.slot == slot { cancelSpotifyRotaryFeedback(restoreUnderlying: false) }
             } else {
@@ -1569,7 +1691,7 @@ final class AppModel: ObservableObject {
             pageID: pageID,
             keyID: "key\(configuration.targetKey)"
         )
-        guard !hasCriticalCoolifyFailure(profile.control(slot.keyID, pageID: slot.pageID)) else { return }
+        guard !hasCriticalCoolifyFailure(profile.control(slot.keyID, pageID: slot.pageID), slot: slot) else { return }
         if radarBenchmarkSlot == slot { cancelRadarAnimationBenchmark(restoreArtwork: false) }
         let now = ProcessInfo.processInfo.systemUptime
         if var session = systemVolumeFeedbackSession, session.slot == slot {
@@ -1625,7 +1747,7 @@ final class AppModel: ObservableObject {
 
     private func uploadSystemVolumeFeedbackArtwork(for slot: LCDArtworkSlot) {
         guard systemVolumeFeedbackSession?.slot == slot,
-              !hasCriticalCoolifyFailure(profile.control(slot.keyID, pageID: slot.pageID)),
+              !hasCriticalCoolifyFailure(profile.control(slot.keyID, pageID: slot.pageID), slot: slot),
               device.isConnected,
               profile.id == slot.profileID,
               profile.activePageID == slot.pageID,
@@ -1704,7 +1826,7 @@ final class AppModel: ObservableObject {
         }
 
         let control = profile.control(slot.keyID, pageID: slot.pageID)
-        if hasCriticalCoolifyFailure(control) {
+        if hasCriticalCoolifyFailure(control, slot: slot) {
             if systemVolumeFeedbackSession?.slot == slot { cancelSystemVolumeFeedback(restoreUnderlying: false) }
             if spotifyRotaryFeedbackSession?.slot == slot { cancelSpotifyRotaryFeedback(restoreUnderlying: false) }
         }
@@ -1719,6 +1841,18 @@ final class AppModel: ObservableObject {
             uploadSpotifyRotaryFeedbackArtwork(for: slot)
             return
         }
+
+        if isGlobalCoolifyOverlayTarget(slot),
+           let snapshot = activeGlobalCoolifyOverlaySnapshot(),
+           let bitmap = CoolifyDeploymentRadarRenderer.makeBitmap(snapshot: snapshot),
+           let fingerprint = liveTileDisplayFingerprint(of: bitmap) {
+            displayedRadarFrames.removeValue(forKey: slot)
+            displayedLiveTileArtwork.removeValue(forKey: slot)
+            uploadGlobalCoolifyOverlay(bitmap, key: key, slot: slot, fingerprint: fingerprint)
+            deferredTransientArtworkRestores.remove(slot)
+            return
+        }
+        displayedGlobalCoolifyOverlays.removeValue(forKey: slot)
 
         if let sourceKey = liveTileSourceKey(for: control),
            let presentation = liveTilePresentation(
@@ -1756,10 +1890,60 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func hasCriticalCoolifyFailure(_ control: ControlProfile) -> Bool {
-        guard control.display == .coolifyDeployments,
-              let connectionID = control.coolifyConnectionID,
-              let snapshot = liveTileStates[.coolify(connectionID)]?.payload?.coolify else { return false }
+    private func uploadGlobalCoolifyOverlay(
+        _ bitmap: NSBitmapImageRep,
+        key: Int,
+        slot: LCDArtworkSlot,
+        fingerprint: Data
+    ) {
+        let profileID = slot.profileID
+        let pageID = slot.pageID
+        if device.uploadArtwork(bitmap, to: key, updatesStatus: false, completion: { [weak self] succeeded in
+            guard let self,
+                  self.profile.id == profileID,
+                  self.profile.activePageID == pageID,
+                  !succeeded,
+                  self.displayedGlobalCoolifyOverlays[slot] == fingerprint else { return }
+            self.displayedGlobalCoolifyOverlays.removeValue(forKey: slot)
+        }) {
+            displayedGlobalCoolifyOverlays[slot] = fingerprint
+        }
+    }
+
+    private func activeGlobalCoolifyOverlaySnapshot(now: Date = Date()) -> CoolifyRadarSnapshot? {
+        guard device.isConnected,
+              globalCoolifyDeploymentOverlay.isEnabled,
+              !externalConnections.isEmpty else { return nil }
+        let snapshots = externalConnections.compactMap { coolifyConnectionMonitors[$0.id]?.snapshot }
+        return CoolifyGlobalDeploymentOverlayArbiter.overlaySnapshot(
+            enabled: globalCoolifyDeploymentOverlay.isEnabled,
+            configuredConnectionCount: externalConnections.count,
+            snapshots: snapshots,
+            now: now
+        )
+    }
+
+    private func isGlobalCoolifyOverlayTarget(_ slot: LCDArtworkSlot) -> Bool {
+        guard slot.profileID == profile.id,
+              slot.pageID == profile.activePageID,
+              let key = Int(slot.keyID.dropFirst(3)) else { return false }
+        return CoolifyGlobalDeploymentOverlayArbiter.targetsKey(
+            key,
+            enabled: globalCoolifyDeploymentOverlay.isEnabled,
+            targetKey: globalCoolifyDeploymentOverlay.targetKey
+        )
+    }
+
+    private func hasCriticalCoolifyFailure(_ control: ControlProfile, slot: LCDArtworkSlot? = nil) -> Bool {
+        if control.display == .coolifyDeployments,
+           let connectionID = control.coolifyConnectionID,
+           let snapshot = liveTileStates[.coolify(connectionID)]?.payload?.coolify,
+           snapshot.blocksNonessentialOverlays {
+            return true
+        }
+        guard let slot,
+              isGlobalCoolifyOverlayTarget(slot),
+              let snapshot = activeGlobalCoolifyOverlaySnapshot() else { return false }
         return snapshot.blocksNonessentialOverlays
     }
 
@@ -1774,6 +1958,13 @@ final class AppModel: ObservableObject {
             if systemVolumeFeedbackSession?.slot == slot { cancelSystemVolumeFeedback(restoreUnderlying: false) }
             if spotifyRotaryFeedbackSession?.slot == slot { cancelSpotifyRotaryFeedback(restoreUnderlying: false) }
         }
+        let globalTargetKey = globalCoolifyDeploymentOverlay.targetKey
+        let globalSlot = LCDArtworkSlot(profileID: profile.id, pageID: pageID, keyID: "key\(globalTargetKey)")
+        if isGlobalCoolifyOverlayTarget(globalSlot),
+           activeGlobalCoolifyOverlaySnapshot()?.blocksNonessentialOverlays == true {
+            if systemVolumeFeedbackSession?.slot == globalSlot { cancelSystemVolumeFeedback(restoreUnderlying: false) }
+            if spotifyRotaryFeedbackSession?.slot == globalSlot { cancelSpotifyRotaryFeedback(restoreUnderlying: false) }
+        }
     }
 
     private static func isSystemVolumeFeedbackAction(id: String, control: ControlProfile) -> Bool {
@@ -1785,6 +1976,8 @@ final class AppModel: ObservableObject {
     private func configureLiveTileMonitoring() {
         let hasActiveAnalogClock = profile.activePage.controls.values.contains { $0.display == .analogClock }
         analogClockTicker.setEnabled(device.isConnected && hasActiveAnalogClock)
+        let hasActiveCalendarDial = profile.activePage.controls.values.contains { $0.display == .calendarDial }
+        calendarDialTicker.setEnabled(device.isConnected && hasActiveCalendarDial)
         let activeKeys = Set(profile.activePage.controls.values.compactMap { control -> LiveTileSourceKey? in
             guard let key = liveTileSourceKey(for: control) else { return nil }
             if case .custom(let configuration) = key {
@@ -1794,7 +1987,7 @@ final class AppModel: ObservableObject {
                       command.count <= CustomLiveTileConfiguration.maximumCommandCharacters else { return nil }
             }
             return key
-        }).filter { $0 != .analogClock && !$0.isExternallyPolled }
+        }).filter { $0 != .analogClock && $0 != .calendarDial && !$0.isExternallyPolled }
         configureCoolifyConnectionMonitoring()
         for (key, monitor) in liveTileMonitors where !activeKeys.contains(key) {
             monitor.setEnabled(false)
@@ -1830,8 +2023,12 @@ final class AppModel: ObservableObject {
     }
 
     private func configureCoolifyConnectionMonitoring() {
-        let referencedIDs = CoolifyDeploymentRadar.connectionIDs(in: profile)
+        var referencedIDs = CoolifyDeploymentRadar.connectionIDs(in: profile)
+        if globalCoolifyDeploymentOverlay.isEnabled {
+            referencedIDs.formUnion(externalConnections.map(\.id))
+        }
         let configurations = Dictionary(uniqueKeysWithValues: externalConnections.map { ($0.id, $0) })
+        let successDuration = TimeInterval(globalCoolifyDeploymentOverlay.successDurationSeconds)
 
         for (id, monitor) in coolifyConnectionMonitors where !referencedIDs.contains(id) || configurations[id] == nil {
             monitor.setEnabled(false)
@@ -1850,12 +2047,14 @@ final class AppModel: ObservableObject {
             let monitor: CoolifyConnectionMonitor
             if let existing = coolifyConnectionMonitors[id] {
                 monitor = existing
+                monitor.setSuccessFeedbackDuration(successDuration)
             } else {
                 do {
                     monitor = try CoolifyConnectionMonitor(
                         configuration: configuration,
                         stateStore: coolifyStateStore,
-                        credentialStore: externalCredentialStore
+                        credentialStore: externalCredentialStore,
+                        successFeedbackDurationSeconds: successDuration
                     )
                 } catch {
                     coolifyConnectionRuntime[id] = CoolifyConnectionRuntimeSummary(
@@ -1901,13 +2100,29 @@ final class AppModel: ObservableObject {
         uploadLiveTileArtworkIfNeeded()
     }
 
-    private func acknowledgeCoolifyFailures(for control: ControlProfile, pageID: String) {
-        guard control.display == .coolifyDeployments,
-              let connectionID = control.coolifyConnectionID,
-              let monitor = coolifyConnectionMonitors[connectionID],
-              monitor.snapshot.unacknowledgedFailureCount > 0 else { return }
-        monitor.acknowledgeFailures()
-        device.recordActionTrace("Acknowledged visible Coolify deployment failure indicator on \(control.id)")
+    private func acknowledgeCoolifyFailures(for control: ControlProfile, controlID: String, pageID: String) {
+        var monitorsToAcknowledge: [String: CoolifyConnectionMonitor] = [:]
+        if control.display == .coolifyDeployments,
+           let connectionID = control.coolifyConnectionID,
+           let monitor = coolifyConnectionMonitors[connectionID],
+           monitor.snapshot.unacknowledgedFailureCount > 0 {
+            monitorsToAcknowledge[connectionID] = monitor
+        }
+        if let key = Int(controlID.dropFirst(3)),
+           CoolifyGlobalDeploymentOverlayArbiter.targetsKey(
+               key,
+               enabled: globalCoolifyDeploymentOverlay.isEnabled,
+               targetKey: globalCoolifyDeploymentOverlay.targetKey
+           ) {
+            for connection in externalConnections {
+                guard let monitor = coolifyConnectionMonitors[connection.id],
+                      monitor.snapshot.unacknowledgedFailureCount > 0 else { continue }
+                monitorsToAcknowledge[connection.id] = monitor
+            }
+        }
+        guard !monitorsToAcknowledge.isEmpty else { return }
+        monitorsToAcknowledge.values.forEach { $0.acknowledgeFailures() }
+        device.recordActionTrace("Acknowledged visible Coolify deployment failure indicator on \(controlID) · action continues")
     }
 
     private func refreshLiveTilePreviews() {
@@ -1920,6 +2135,13 @@ final class AppModel: ObservableObject {
         if key == .spotifyNowPlaying { return }
         if key == .analogClock {
             guard let bitmap = AnalogClockArtworkRenderer.makeBitmap() else { return }
+            var previews = liveTilePreviews
+            previews[key] = LCDArtworkPipeline.previewImage(from: bitmap)
+            liveTilePreviews = previews
+            return
+        }
+        if key == .calendarDial {
+            guard let bitmap = CalendarDialArtworkRenderer.makeBitmap() else { return }
             var previews = liveTilePreviews
             previews[key] = LCDArtworkPipeline.previewImage(from: bitmap)
             liveTilePreviews = previews
@@ -1959,6 +2181,9 @@ final class AppModel: ObservableObject {
     private func liveTileArtwork(_ state: LiveTileState, control: ControlProfile) -> NSBitmapImageRep? {
         if control.display == .analogClock {
             return AnalogClockArtworkRenderer.makeBitmap()
+        }
+        if control.display == .calendarDial {
+            return CalendarDialArtworkRenderer.makeBitmap()
         }
         if control.display == .spotifyNowPlaying {
             return SpotifyNowPlayingArtworkRenderer.render(state.payload?.spotify)
