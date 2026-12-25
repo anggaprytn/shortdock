@@ -59,8 +59,8 @@ ShortDock is a native Swift app using AppKit, SwiftUI, Core Audio, and IOKit HID
 
 - [Live Tile contract and provider details](docs/live-tiles.md)
 - [Coolify polling, lifecycle detection, and API limitations](docs/coolify-deployment-radar.md)
-- [Device protocol and hardware notes](PROTOCOL.md)
-- [Source provenance](PROVENANCE.md)
+- [Device protocol and hardware notes](docs/PROTOCOL.md)
+- [Source provenance](docs/PROVENANCE.md)
 - [v0.2.0 release readiness](docs/release-readiness-v0.2.0.md)
 - [MIT License](LICENSE)
 

@@ -1,4 +1,41 @@
-.DS_Store
-build/
-dist/
+# macOS, editor, and local tooling state
+**/.DS_Store
 *.xcuserstate
+xcuserdata/
+DerivedData/
+.swiftpm/
+.playwright-mcp/
+
+# Build products and distribution bundles
+/build/
+/dist/
+.build/
+*.app/
+*.xcarchive/
+*.dSYM/
+*.dmg
+*.pkg
+*.ipa
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# Local backups, credentials, and temporary files
+backup/
+backups/
+Backup/
+Backups/
+ShortDock-ManualBackups/
+*.shortdock
+*.backup
+*.bak
+.env
+.env.*
+!.env.example
+*.tmp
+*.temp
+*.log
+*.swp
+*.swo
+*~
