@@ -705,6 +705,10 @@ struct MainView: View {
                 networkDisplayEditor
             case .customLiveTile:
                 customLiveTileEditor
+            case .analogClock:
+                Text("Uses the current system time and local timezone.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
         }
     }

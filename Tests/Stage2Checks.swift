@@ -264,6 +264,8 @@ struct Stage2Checks {
         testWorkspaceNavigationMigration()
         testWorkspaceNavigationCommandMappings()
         testSpotifyPlaybackScripts()
+        testAnalogClockSelectionAndMinuteSchedule()
+        testAnalogClockArtworkAndJPEGFixtures()
         testSpotifyNowPlayingArtwork()
         if ProcessInfo.processInfo.environment["SHORTDOCK_SPOTIFY_LIVE_VALIDATION"] == "1" {
             testSpotifyLiveProviderAndOutputFrames()
@@ -1437,6 +1439,217 @@ struct Stage2Checks {
         )
         let decodedConfiguration = try? JSONDecoder().decode(ControlProfile.self, from: JSONEncoder().encode(independentConfiguration))
         expect(decodedConfiguration?.action == .systemMediaKey && decodedConfiguration?.systemMediaKey == .nextTrack && decodedConfiguration?.display == .spotifyNowPlaying, "Spotify display and playback action save independently")
+    }
+
+    @MainActor
+    private static func testAnalogClockSelectionAndMinuteSchedule() {
+        expect(DisplayKind.allCases.contains(.analogClock), "Analog Clock appears in the unified Display selector")
+        expect(DisplayKind.analogClock.title == "Analog Clock", "Analog Clock selector label is concise")
+        expect(LiveTileSourceKey.analogClock.dataSource == nil, "Analog Clock uses no polling provider")
+        expect(LiveTileSourceKey.analogClock.interval == 60, "Analog Clock has at most one minute frame cadence")
+
+        let configured = ControlProfile(
+            id: "key1",
+            action: .shellCommand,
+            shellCommand: "printf independent",
+            display: .analogClock
+        )
+        let decoded = try? JSONDecoder().decode(ControlProfile.self, from: JSONEncoder().encode(configured))
+        expect(
+            decoded?.action == .shellCommand
+                && decoded?.shellCommand == "printf independent"
+                && decoded?.display == .analogClock,
+            "Analog Clock and its control action persist independently"
+        )
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let sample = Date(timeIntervalSince1970: 1_704_067_297.25)
+        expect(
+            abs(AnalogClockMinuteTicker.intervalUntilNextMinuteBoundary(after: sample, calendar: utc) - 22.75) < 0.001,
+            "Analog Clock schedules from the current second to the next minute boundary"
+        )
+        let exactBoundary = Date(timeIntervalSince1970: 1_704_067_320)
+        expect(
+            abs(AnalogClockMinuteTicker.intervalUntilNextMinuteBoundary(after: exactBoundary, calendar: utc) - 60) < 0.001,
+            "Analog Clock schedules the next frame one minute after an exact boundary"
+        )
+
+        let ticker = AnalogClockMinuteTicker()
+        var refreshCount = 0
+        ticker.onMinute = { refreshCount += 1 }
+        ticker.setEnabled(true)
+        expect(refreshCount == 1, "enabling a visible Analog Clock refreshes immediately")
+        ticker.refreshImmediately()
+        expect(refreshCount == 2, "clock and timezone changes can refresh an enabled Analog Clock immediately")
+        ticker.setEnabled(false)
+        ticker.refreshImmediately()
+        expect(refreshCount == 2 && !ticker.isEnabled, "inactive Analog Clock stops and ignores refresh requests")
+    }
+
+    private static func testAnalogClockArtworkAndJPEGFixtures() {
+        let samples: [(String, Int, Int)] = [
+            ("12-00", 12, 0),
+            ("03-15", 3, 15),
+            ("06-30", 6, 30),
+            ("09-45", 9, 45),
+            ("10-10", 10, 10),
+            ("11-59", 11, 59),
+        ]
+        let outputDirectory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHORTDOCK_ANALOG_CLOCK_OUTPUT"]
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("ShortDock-Analog-Clock-Review", isDirectory: true).path,
+            isDirectory: true)
+
+        do {
+            try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        } catch {
+            expect(false, "create the Analog Clock native artwork review folder: \(error)")
+            return
+        }
+
+        for (name, hour, minute) in samples {
+            guard let bitmap = AnalogClockArtworkRenderer.makeBitmap(hour: hour, minute: minute) else {
+                expect(false, "render Analog Clock at \(name.replacingOccurrences(of: "-", with: ":"))")
+                continue
+            }
+            expect(bitmap.pixelsWide == 64 && bitmap.pixelsHigh == 64, "Analog Clock \(name) uses native 64 × 64 LCD pixels")
+            expectBlackPixel(bitmap, x: 0, y: 0, named: "Analog Clock \(name) background")
+            expectBlackPixel(bitmap, x: 63, y: 63, named: "Analog Clock \(name) opposite corner")
+            expectBrightNeutralPixelAt(bitmap, x: 32, y: 32, named: "Analog Clock \(name) center pivot")
+            expectClockMarkers(bitmap, named: name)
+            expectClockEdgePadding(bitmap, named: name)
+            expectNoChromaticClockPixels(bitmap, named: name)
+
+            if name == "03-15" {
+                expectBrightNeutralPixelAt(bitmap, x: 47, y: 31, named: "03:15 minute hand extends beyond the hour hand", minimumBrightness: 0.6)
+                expectBrightNeutralPixelAt(bitmap, x: 43, y: 33, named: "03:15 hour hand follows the minute proportion", minimumBrightness: 0.6)
+            } else if name == "06-30" {
+                expectBrightNeutralPixelAt(bitmap, x: 32, y: 46, named: "06:30 minute hand points down", minimumBrightness: 0.6)
+                expectBrightNeutralPixelAt(bitmap, x: 30, y: 39, named: "06:30 hour hand follows the minute proportion", minimumBrightness: 0.6)
+            }
+
+            guard let png = bitmap.representation(using: .png, properties: [:]),
+                  let jpeg = LCDArtworkPipeline.makeDeviceJPEG(from: bitmap),
+                  let decodedJPEG = NSBitmapImageRep(data: jpeg) else {
+                expect(false, "encode Analog Clock \(name) through the canonical JPEG pipeline")
+                continue
+            }
+            expect(decodedJPEG.pixelsWide == 64 && decodedJPEG.pixelsHigh == 64, "Analog Clock \(name) device JPEG remains 64 × 64")
+            expectClockMarkers(decodedJPEG, named: "\(name) device JPEG", channelTolerance: 0.08)
+            do {
+                try png.write(to: outputDirectory.appendingPathComponent("analog-clock-\(name).png"), options: .atomic)
+                try jpeg.write(to: outputDirectory.appendingPathComponent("analog-clock-\(name)-device.jpg"), options: .atomic)
+            } catch {
+                expect(false, "write Analog Clock \(name) review fixtures: \(error)")
+            }
+            expectN3DeviceOrientation(bitmap, named: "Analog Clock \(name)")
+        }
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        var jakarta = utc
+        jakarta.timeZone = TimeZone(identifier: "Asia/Jakarta")!
+        let referenceDate = Date(timeIntervalSince1970: 1_704_067_200)
+        let utcArtwork = AnalogClockArtworkRenderer.makeBitmap(at: referenceDate, calendar: utc)
+        let localArtwork = AnalogClockArtworkRenderer.makeBitmap(at: referenceDate, calendar: jakarta)
+        expect(
+            utcArtwork.flatMap(UniversalLiveTileRenderer.fingerprint) != localArtwork.flatMap(UniversalLiveTileRenderer.fingerprint),
+            "Analog Clock artwork follows the selected local timezone"
+        )
+        print("Analog Clock visual fixtures: six canonical 64 × 64 PNGs and device JPEGs saved to \(outputDirectory.path)")
+    }
+
+    private static func expectClockMarkers(
+        _ bitmap: NSBitmapImageRep,
+        named name: String,
+        channelTolerance: Double = 0.02
+    ) {
+        for (x, y, label) in [(32, 8, "12 o'clock"), (55, 31, "3 o'clock"), (32, 54, "6 o'clock"), (9, 31, "9 o'clock")] {
+            expectBrightNeutralPixelAt(bitmap, x: x, y: y, named: "Analog Clock \(name) has white \(label) marker")
+        }
+        for index in [1, 2, 4, 5, 7, 8, 10, 11] {
+            let angle = Double(index) * .pi / 6
+            let radius = 23.8
+            let x = Int((32 + sin(angle) * radius).rounded())
+            let y = Int((63 - (32 + cos(angle) * radius)).rounded())
+            var brightestNeutralMarkerPixel = 0.0
+            for offsetX in -1...1 {
+                for offsetY in -1...1 {
+                    guard let color = bitmap.colorAt(x: x + offsetX, y: y + offsetY)?.usingColorSpace(.deviceRGB) else { continue }
+                    guard color.redComponent < 0.76,
+                          abs(color.redComponent - color.greenComponent) < channelTolerance,
+                          abs(color.greenComponent - color.blueComponent) < channelTolerance else { continue }
+                    brightestNeutralMarkerPixel = max(brightestNeutralMarkerPixel, color.redComponent)
+                }
+            }
+            expect(brightestNeutralMarkerPixel > 0.3, "Analog Clock \(name) retains visible gray hour marker \(index)")
+        }
+    }
+
+    private static func expectClockEdgePadding(_ bitmap: NSBitmapImageRep, named name: String) {
+        var minimumX = bitmap.pixelsWide
+        var maximumX = -1
+        var minimumY = bitmap.pixelsHigh
+        var maximumY = -1
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                      max(color.redComponent, max(color.greenComponent, color.blueComponent)) > 0.1 else { continue }
+                minimumX = min(minimumX, x)
+                maximumX = max(maximumX, x)
+                minimumY = min(minimumY, y)
+                maximumY = max(maximumY, y)
+            }
+        }
+        expect(minimumX >= 5 && minimumX <= 7, "Analog Clock \(name) keeps balanced left edge padding")
+        expect(maximumX >= 56 && maximumX <= 58, "Analog Clock \(name) keeps balanced right edge padding")
+        expect(minimumY >= 5 && minimumY <= 7, "Analog Clock \(name) keeps balanced lower edge padding")
+        expect(maximumY >= 56 && maximumY <= 58, "Analog Clock \(name) keeps balanced upper edge padding")
+    }
+
+    private static func expectNoChromaticClockPixels(_ bitmap: NSBitmapImageRep, named name: String) {
+        var containsColor = false
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if abs(color.redComponent - color.greenComponent) > 0.01
+                    || abs(color.greenComponent - color.blueComponent) > 0.01 {
+                    containsColor = true
+                    break
+                }
+            }
+            if containsColor { break }
+        }
+        expect(!containsColor, "Analog Clock \(name) contains monochrome artwork only")
+    }
+
+    private static func expectBlackPixel(_ bitmap: NSBitmapImageRep, x: Int, y: Int, named name: String) {
+        guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else {
+            expect(false, "read \(name)")
+            return
+        }
+        expect(max(color.redComponent, max(color.greenComponent, color.blueComponent)) < 0.01, "\(name) is pure black")
+    }
+
+    private static func expectBrightNeutralPixelAt(
+        _ bitmap: NSBitmapImageRep,
+        x: Int,
+        y: Int,
+        named name: String,
+        minimumBrightness: Double = 0.82
+    ) {
+        guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else {
+            expect(false, "read \(name)")
+            return
+        }
+        expect(
+            color.redComponent > minimumBrightness
+                && color.greenComponent > minimumBrightness
+                && color.blueComponent > minimumBrightness
+                && abs(color.redComponent - color.greenComponent) < 0.03
+                && abs(color.greenComponent - color.blueComponent) < 0.03,
+            "\(name) (sample RGB \(String(format: "%.2f/%.2f/%.2f", color.redComponent, color.greenComponent, color.blueComponent)))"
+        )
     }
 
     @MainActor

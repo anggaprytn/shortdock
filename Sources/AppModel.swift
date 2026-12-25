@@ -40,6 +40,7 @@ final class AppModel: ObservableObject {
     private let liveTileRenderer = UniversalLiveTileRenderer()
     private let systemStatsRenderer = SystemStatsArtworkRenderer()
     private let networkLiveTileRenderer = NetworkLiveTileArtworkRenderer()
+    private let analogClockTicker = AnalogClockMinuteTicker()
     private let selectedProfileDefaultsKey = "ShortDock.selectedProfileName"
     private var herdrMonitoringStarted = false
     private var currentRadarFrame = AgentRadarFrame.empty
@@ -67,6 +68,8 @@ final class AppModel: ObservableObject {
     private var appActivationObserver: NSObjectProtocol?
     private var workspaceWillSleepObserver: NSObjectProtocol?
     private var workspaceDidWakeObserver: NSObjectProtocol?
+    private var systemClockObserver: NSObjectProtocol?
+    private var systemTimeZoneObserver: NSObjectProtocol?
     private var backupInspection: PortableBackupInspection?
     private var configurationWritesBlocked = false
 
@@ -248,6 +251,7 @@ final class AppModel: ObservableObject {
             self.pageTransitions.disconnect()
             self.displayedRadarFrames.removeAll()
             self.displayedLiveTileArtwork.removeAll()
+            self.analogClockTicker.setEnabled(false)
             self.cancelCustomLiveTileTest()
             self.liveTileMonitors.values.forEach { $0.setEnabled(false) }
             self.liveTileMonitors.removeAll()
@@ -274,6 +278,7 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 self.liveTileMonitors.values.forEach { $0.setEnabled(false) }
                 self.liveTileMonitors.removeAll()
+                self.analogClockTicker.setEnabled(false)
                 self.coolifyConnectionMonitors.values.forEach { $0.setEnabled(false) }
                 self.cancelSystemVolumeFeedback(restoreUnderlying: false)
                 self.cancelSpotifyRotaryFeedback(restoreUnderlying: false)
@@ -291,6 +296,25 @@ final class AppModel: ObservableObject {
                 self.syncConfiguredImages()
                 self.configureLiveTileMonitoring()
             }
+        }
+        systemClockObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemClockDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.analogClockTicker.refreshImmediately() }
+        }
+        systemTimeZoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.analogClockTicker.refreshImmediately() }
+        }
+        analogClockTicker.onMinute = { [weak self] in
+            guard let self else { return }
+            self.refreshLiveTilePreview(for: .analogClock)
+            self.uploadLiveTileArtworkIfNeeded()
         }
         herdrProvider.onUpdate = { [weak self] update in
             // Herdr delivers a sequence-ordered stream on one serial queue. Keep
@@ -317,6 +341,8 @@ final class AppModel: ObservableObject {
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         if let workspaceWillSleepObserver { workspaceCenter.removeObserver(workspaceWillSleepObserver) }
         if let workspaceDidWakeObserver { workspaceCenter.removeObserver(workspaceDidWakeObserver) }
+        if let systemClockObserver { NotificationCenter.default.removeObserver(systemClockObserver) }
+        if let systemTimeZoneObserver { NotificationCenter.default.removeObserver(systemTimeZoneObserver) }
     }
 
     func refreshInputPermissionStatus() {
@@ -381,6 +407,8 @@ final class AppModel: ObservableObject {
             return .custom(control.customLiveTile)
         case .spotifyNowPlaying:
             return .spotifyNowPlaying
+        case .analogClock:
+            return .analogClock
         case .coolifyDeployments:
             guard let connectionID = control.coolifyConnectionID, !connectionID.isEmpty else { return nil }
             return .coolify(connectionID)
@@ -1309,6 +1337,7 @@ final class AppModel: ObservableObject {
     func syncConfiguredImages(pageID requestedPageID: String? = nil) {
         cancelRadarAnimationBenchmark(restoreArtwork: false)
         guard device.isConnected else {
+            analogClockTicker.setEnabled(false)
             liveTileMonitors.values.forEach { $0.setEnabled(false) }
             liveTileMonitors.removeAll()
             return
@@ -1754,6 +1783,8 @@ final class AppModel: ObservableObject {
     }
 
     private func configureLiveTileMonitoring() {
+        let hasActiveAnalogClock = profile.activePage.controls.values.contains { $0.display == .analogClock }
+        analogClockTicker.setEnabled(device.isConnected && hasActiveAnalogClock)
         let activeKeys = Set(profile.activePage.controls.values.compactMap { control -> LiveTileSourceKey? in
             guard let key = liveTileSourceKey(for: control) else { return nil }
             if case .custom(let configuration) = key {
@@ -1763,7 +1794,7 @@ final class AppModel: ObservableObject {
                       command.count <= CustomLiveTileConfiguration.maximumCommandCharacters else { return nil }
             }
             return key
-        }).filter { !$0.isExternallyPolled }
+        }).filter { $0 != .analogClock && !$0.isExternallyPolled }
         configureCoolifyConnectionMonitoring()
         for (key, monitor) in liveTileMonitors where !activeKeys.contains(key) {
             monitor.setEnabled(false)
@@ -1887,6 +1918,13 @@ final class AppModel: ObservableObject {
 
     private func refreshLiveTilePreview(for key: LiveTileSourceKey) {
         if key == .spotifyNowPlaying { return }
+        if key == .analogClock {
+            guard let bitmap = AnalogClockArtworkRenderer.makeBitmap() else { return }
+            var previews = liveTilePreviews
+            previews[key] = LCDArtworkPipeline.previewImage(from: bitmap)
+            liveTilePreviews = previews
+            return
+        }
         let state = liveTileStates[key] ?? .unavailable
         let bitmap: NSBitmapImageRep?
         if key == .systemStats {
@@ -1919,6 +1957,9 @@ final class AppModel: ObservableObject {
     }
 
     private func liveTileArtwork(_ state: LiveTileState, control: ControlProfile) -> NSBitmapImageRep? {
+        if control.display == .analogClock {
+            return AnalogClockArtworkRenderer.makeBitmap()
+        }
         if control.display == .spotifyNowPlaying {
             return SpotifyNowPlayingArtworkRenderer.render(state.payload?.spotify)
         }

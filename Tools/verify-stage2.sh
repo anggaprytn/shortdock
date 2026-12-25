@@ -26,6 +26,7 @@ swiftc \
   "$ROOT_DIR/Sources/AgentRadar.swift" \
   "$ROOT_DIR/Sources/LCDPageTransition.swift" \
   "$ROOT_DIR/Sources/LCDArtworkPipeline.swift" \
+  "$ROOT_DIR/Sources/AnalogClock.swift" \
   "$ROOT_DIR/Sources/LiveTiles.swift" \
   "$ROOT_DIR/Sources/SystemStats.swift" \
   "$ROOT_DIR/Sources/NetworkLiveTile.swift" \
@@ -39,4 +40,4 @@ swiftc \
   "$ROOT_DIR/Tests/Stage2Checks.swift" \
   -o "$OUTPUT_DIR/ShortDockStage2Checks"
 
-"$OUTPUT_DIR/ShortDockStage2Checks"
+SHORTDOCK_ANALOG_CLOCK_OUTPUT="${SHORTDOCK_ANALOG_CLOCK_OUTPUT:-$OUTPUT_DIR/analog-clock}" "$OUTPUT_DIR/ShortDockStage2Checks"

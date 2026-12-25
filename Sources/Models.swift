@@ -83,6 +83,7 @@ enum DisplayKind: String, Codable, CaseIterable, Identifiable {
     case systemStats
     case network
     case customLiveTile
+    case analogClock
 
     var id: String { rawValue }
 
@@ -96,6 +97,7 @@ enum DisplayKind: String, Codable, CaseIterable, Identifiable {
         case .systemStats: return "System Stats"
         case .network: return "Network"
         case .customLiveTile: return "Custom Live Tile"
+        case .analogClock: return "Analog Clock"
         }
     }
 }
