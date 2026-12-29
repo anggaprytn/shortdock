@@ -754,7 +754,8 @@ struct Stage2Checks {
             CoolifyDeploymentObservation(deploymentID: "active-1", applicationUUID: "app-1", lifecycle: .running, createdAt: baselineTime.addingTimeInterval(-10)),
             CoolifyDeploymentObservation(deploymentID: "active-2", applicationUUID: "app-1", lifecycle: .queued, createdAt: baselineTime.addingTimeInterval(-5)),
         ], at: baselineTime)
-        expect(state.snapshot(health: .fresh).unacknowledgedFailureCount == 0, "initial Coolify baseline does not notify old failures")
+        expect(state.snapshot(health: .fresh, now: baselineTime).unacknowledgedFailureCount == 0, "initial Coolify baseline does not notify old failures")
+        expect(state.snapshot(health: .fresh, now: baselineTime).recentFailureCount == 0, "initial Coolify baseline does not create terminal overlay feedback")
         expect(state.recentSuccessUntil == nil, "initial Coolify baseline does not show historical successful deployments")
         expect(state.snapshot(health: .fresh).activeDeploymentCount == 2, "multiple active Coolify deployments are counted together")
 
@@ -782,20 +783,24 @@ struct Stage2Checks {
             let active = try await client.pollActiveDeployments(token: "fixture-token", awaitingTerminalConfirmation: [])
             let observation = try await client.reconcileHistory(applicationUUIDs: discovery.applicationUUIDs, token: "fixture-token")
             state.apply(observation.deployments, at: baselineTime.addingTimeInterval(10))
-            let snapshot = state.snapshot(health: .fresh)
+            let snapshot = state.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(10))
             expect(discovery.requestCount == 1 && active.requestCount == 1 && observation.requestCount == 1, "Coolify uses independent one-request discovery, active, and history fixture operations")
             expect(discovery.responseBytes + active.responseBytes + observation.responseBytes == resourcesFixture.utf8.count + 2 + historyFixture.count, "Coolify fixture measures full responses, including ignored fields")
             expect(unusedFixtureBytes > 20_000, "Coolify fixture includes measurable unused logs and configuration snapshot payload")
             expect(snapshot.activeDeploymentCount == 0, "completed and cancelled deployments leave the active deployment count")
             expect(snapshot.unacknowledgedFailureCount == 1, "a fast failed deployment found in history becomes visible")
+            expect(snapshot.recentFailureCount == 1, "a newly discovered post-baseline failure receives a temporary feedback deadline")
             expect(snapshot.visualState(now: baselineTime.addingTimeInterval(10)) == .failed(1), "unacknowledged Coolify failures outrank active and recent-success states")
             expect(snapshot.blocksNonessentialOverlays, "unacknowledged Coolify failure blocks Spotify and volume overlays on its key")
             expect(state.deployments["cancelled-1"]?.lifecycle == .cancelled, "cancelled deployments remain explicitly recorded")
             expect(state.recentSuccessUntil == baselineTime.addingTimeInterval(15), "verified successful completion is shown for five seconds")
+            let failureFeedbackUntil = state.deployments["fast-failure"]?.terminalFeedbackUntil
             state.apply(observation.deployments + active.deployments + observation.deployments, at: baselineTime.addingTimeInterval(11))
-            expect(state.snapshot(health: .fresh).unacknowledgedFailureCount == 1, "duplicate response records do not duplicate failure counts")
+            expect(state.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(11)).unacknowledgedFailureCount == 1, "duplicate response records do not duplicate failure counts")
+            expect(state.deployments["fast-failure"]?.terminalFeedbackUntil == failureFeedbackUntil, "repeated polling does not restart failure feedback")
             let repeatedHistory = try await client.reconcileHistory(applicationUUIDs: discovery.applicationUUIDs, token: "fixture-token")
-            expect(repeatedHistory.requestCount == 1 && state.snapshot(health: .fresh).unacknowledgedFailureCount == 1, "historical and active polling deduplicate notification state by deployment ID")
+            expect(repeatedHistory.requestCount == 1 && state.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(11)).unacknowledgedFailureCount == 1, "historical and active polling deduplicate notification state by deployment ID")
+            expect(state.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(16)).recentFailureCount == 0, "failure feedback expires independently of its retained failure history")
             let combinedBytes = discovery.responseBytes + active.responseBytes + observation.responseBytes
             print(String(format: "Coolify one-app fixture payload: %d bytes across 3 independently scheduled GETs, including %d unused log/config bytes", combinedBytes, unusedFixtureBytes))
         } catch {
@@ -955,12 +960,64 @@ struct Stage2Checks {
         oldFailure.apply([
             CoolifyDeploymentObservation(deploymentID: "old-failure", applicationUUID: "app-1", lifecycle: .failed, createdAt: baselineTime.addingTimeInterval(-1))
         ], at: baselineTime.addingTimeInterval(1))
-        expect(oldFailure.snapshot(health: .fresh).unacknowledgedFailureCount == 0, "history first observed after baseline does not alert on an older failure")
+        expect(oldFailure.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(1)).unacknowledgedFailureCount == 0, "history first observed after baseline does not alert on an older failure")
+        expect(oldFailure.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(1)).recentFailureCount == 0, "history first observed after baseline does not create a failure overlay")
         oldFailure.apply([
             CoolifyDeploymentObservation(deploymentID: "unknown-1", applicationUUID: "app-1", lifecycle: .unknown, createdAt: baselineTime.addingTimeInterval(2))
         ], at: baselineTime.addingTimeInterval(2))
         expect(oldFailure.snapshot(health: .fresh).unknownDeploymentCount == 1, "unmapped terminal status remains visibly unknown")
         expect(oldFailure.snapshot(health: .stale).visualState(now: baselineTime.addingTimeInterval(3)) == .stale, "stale provider data remains distinguishable from confirmed idle")
+
+        var pendingTerminalState = CoolifyPersistedConnectionState()
+        pendingTerminalState.apply([
+            CoolifyDeploymentObservation(deploymentID: "pending-terminal", applicationUUID: "app-1", lifecycle: .running, createdAt: baselineTime)
+        ], at: baselineTime)
+        pendingTerminalState.apply([
+            CoolifyDeploymentObservation(
+                deploymentID: "pending-terminal",
+                applicationUUID: "app-1",
+                lifecycle: .failed,
+                createdAt: baselineTime,
+                terminalConfirmationPending: true
+            )
+        ], at: baselineTime.addingTimeInterval(1))
+        expect(pendingTerminalState.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(1)).recentFailureCount == 0,
+               "an unverified terminal observation does not trigger failure feedback")
+
+        var concurrentState = CoolifyPersistedConnectionState()
+        concurrentState.apply([
+            CoolifyDeploymentObservation(deploymentID: "concurrent-failure", applicationUUID: "app-1", lifecycle: .running, createdAt: baselineTime),
+            CoolifyDeploymentObservation(deploymentID: "concurrent-success", applicationUUID: "app-1", lifecycle: .running, createdAt: baselineTime),
+        ], at: baselineTime)
+        concurrentState.apply([
+            CoolifyDeploymentObservation(deploymentID: "concurrent-failure", applicationUUID: "app-1", lifecycle: .failed, createdAt: baselineTime),
+            CoolifyDeploymentObservation(deploymentID: "concurrent-success", applicationUUID: "app-1", lifecycle: .running, createdAt: baselineTime),
+        ], at: baselineTime.addingTimeInterval(1))
+        let overlapping = concurrentState.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(1))
+        let overlappingOverlay = CoolifyGlobalDeploymentOverlayArbiter.overlaySnapshot(
+            enabled: true,
+            configuredConnectionCount: 1,
+            snapshots: [overlapping],
+            now: baselineTime.addingTimeInterval(1)
+        )
+        expect(overlapping.activeDeploymentCount == 1 && overlappingOverlay?.visualState(now: baselineTime.addingTimeInterval(1)) == .deploying(1),
+               "concurrent active deployments keep deploying feedback visible while another deployment fails")
+        let terminalAt = baselineTime.addingTimeInterval(2)
+        concurrentState.apply([
+            CoolifyDeploymentObservation(deploymentID: "concurrent-failure", applicationUUID: "app-1", lifecycle: .failed, createdAt: baselineTime),
+            CoolifyDeploymentObservation(deploymentID: "concurrent-success", applicationUUID: "app-1", lifecycle: .succeeded, createdAt: baselineTime),
+        ], at: terminalAt)
+        let concurrentTerminal = concurrentState.snapshot(health: .fresh, now: terminalAt)
+        expect(concurrentTerminal.recentFailureCount == 1 && concurrentTerminal.recentSuccessUntil == terminalAt.addingTimeInterval(5),
+               "concurrent verified terminal outcomes keep independent feedback deadlines")
+        concurrentState.apply([
+            CoolifyDeploymentObservation(deploymentID: "concurrent-failure", applicationUUID: "app-1", lifecycle: .failed, createdAt: baselineTime),
+            CoolifyDeploymentObservation(deploymentID: "concurrent-success", applicationUUID: "app-1", lifecycle: .succeeded, createdAt: baselineTime),
+        ], at: terminalAt.addingTimeInterval(1))
+        expect(concurrentState.deployments["concurrent-failure"]?.terminalFeedbackUntil == baselineTime.addingTimeInterval(6),
+               "repeated concurrent polling does not restart either terminal timer")
+        expect(concurrentState.recentSuccessUntil == terminalAt.addingTimeInterval(5),
+               "repeated concurrent polling does not restart the independent success timer")
 
         let persistenceBenchmarkRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("ShortDock-Coolify-Persistence-Benchmark-\(UUID().uuidString)", isDirectory: true)
@@ -1005,8 +1062,11 @@ struct Stage2Checks {
             ], at: baselineTime.addingTimeInterval(1))
             try stateStore.save(persistedFailure, connectionID: connection.id)
             let restartedState = try stateStore.load(connectionID: connection.id)
-            let restartedSnapshot = restartedState.snapshot(health: .fresh)
+            let restartedSnapshot = restartedState.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(1))
             expect(restartedSnapshot.unacknowledgedFailureCount == 1 && restartedSnapshot.blocksNonessentialOverlays, "unacknowledged Coolify failure survives application restart")
+            expect(restartedSnapshot.recentFailureCount == 1, "a newly verified failure keeps only its remaining feedback window across restart")
+            expect(restartedState.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(7)).recentFailureCount == 0,
+                   "restarting after feedback expiry does not replay a historical failure")
 
             var acknowledgedState = restartedState
             acknowledgedState.acknowledgeFailures(at: baselineTime.addingTimeInterval(2))
@@ -1015,6 +1075,34 @@ struct Stage2Checks {
             expect(acknowledgedAfterRestart.snapshot(health: .fresh).unacknowledgedFailureCount == 0, "failure acknowledgment survives another application restart")
             expect(acknowledgedAfterRestart.deployments["new-failure"]?.lifecycle == .failed, "acknowledgment never marks a failed deployment as resolved")
             expect(!acknowledgedAfterRestart.snapshot(health: .fresh).blocksNonessentialOverlays, "acknowledged failures release Spotify and volume overlay priority")
+            expect(acknowledgedAfterRestart.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(2)).recentFailureCount == 1,
+                   "acknowledgment does not control or restart the independent five-second terminal feedback window")
+            expect(acknowledgedAfterRestart.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(2)).blocksNonessentialOverlays,
+                   "verified failure feedback keeps priority until its timer expires")
+
+            let legacyFailure = CoolifyTrackedDeployment(
+                id: "legacy-unacknowledged",
+                applicationUUID: "app-1",
+                lifecycle: .failed,
+                failureAcknowledged: false,
+                createdAt: baselineTime,
+                lastObservedAt: baselineTime
+            )
+            var legacyState = CoolifyPersistedConnectionState()
+            legacyState.baselineEstablished = true
+            legacyState.baselineAt = baselineTime
+            legacyState.deployments[legacyFailure.id] = legacyFailure
+            let legacyData = try JSONEncoder().encode(legacyState)
+            let legacyArchive = try JSONDecoder().decode(CoolifyPersistedConnectionState.self, from: legacyData)
+            let legacySnapshot = legacyArchive.snapshot(health: .fresh, now: baselineTime.addingTimeInterval(100))
+            expect(legacySnapshot.unacknowledgedFailureCount == 1 && legacySnapshot.recentFailureCount == 0,
+                   "legacy unacknowledged failure history remains stored without replaying a notification")
+            expect(CoolifyGlobalDeploymentOverlayArbiter.overlaySnapshot(
+                enabled: true,
+                configuredConnectionCount: 1,
+                snapshots: [legacySnapshot],
+                now: baselineTime.addingTimeInterval(100)
+            ) == nil, "legacy unacknowledged failures cannot occupy the global overlay after upgrade")
         } catch {
             expect(false, "Coolify failure acknowledgment persistence fixtures run: \(error)")
         }
@@ -1208,6 +1296,63 @@ struct Stage2Checks {
             expiryMonitor.setEnabled(false)
             expect(historySuccessDisplayedAt != nil, "historical reconciliation displays a verified success event")
             expect(historySuccessExpired, "historical reconciliation schedules success expiry without waiting for another Coolify poll")
+
+            let failureExpiryRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ShortDock-Coolify-Failure-Expiry-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: failureExpiryRoot) }
+            let failureCreatedAt = Date()
+            var failureExpiryState = CoolifyPersistedConnectionState()
+            failureExpiryState.apply([
+                CoolifyDeploymentObservation(
+                    deploymentID: "verified-failure",
+                    applicationUUID: "app-1",
+                    lifecycle: .running,
+                    createdAt: failureCreatedAt.addingTimeInterval(-10)
+                )
+            ], at: failureCreatedAt.addingTimeInterval(-5))
+            let failureExpiryStore = CoolifyStateStore(rootURL: failureExpiryRoot)
+            try failureExpiryStore.save(failureExpiryState, connectionID: connection.id)
+            let failureExpiryTransport = FixtureExternalRequestTransport()
+            failureExpiryTransport.set("/api/v1/resources", json: "[]")
+            failureExpiryTransport.set("/api/v1/deployments", json: "[]")
+            failureExpiryTransport.set(
+                "/api/v1/deployments/verified-failure",
+                json: #"{"deployment_uuid":"verified-failure","application_id":"10","status":"failed","created_at":"\#(ISO8601DateFormatter().string(from: failureCreatedAt.addingTimeInterval(-10)))"}"#
+            )
+            let failureExpiryMonitor = try CoolifyConnectionMonitor(
+                configuration: connection,
+                stateStore: failureExpiryStore,
+                credentialStore: credentials,
+                transport: failureExpiryTransport,
+                activePollingInterval: 30,
+                discoveryInterval: 30,
+                historyInterval: 30,
+                historyRequestSpacing: 0
+            )
+            var failureOverlayDisplayed = false
+            var failureOverlayRestored = false
+            var activePollCountAtRestore: Int?
+            failureExpiryMonitor.onStateChange = { snapshot, _ in
+                if snapshot.recentFailureCount > 0 { failureOverlayDisplayed = true }
+                if failureOverlayDisplayed,
+                   snapshot.recentFailureCount == 0,
+                   CoolifyGlobalDeploymentOverlayArbiter.overlaySnapshot(
+                       enabled: true,
+                       configuredConnectionCount: 1,
+                       snapshots: [snapshot]
+                   ) == nil {
+                    failureOverlayRestored = true
+                    activePollCountAtRestore = failureExpiryMonitor.pollCount
+                }
+            }
+            let failureExpiryStarted = ProcessInfo.processInfo.systemUptime
+            failureExpiryMonitor.setEnabled(true)
+            while !failureOverlayRestored && ProcessInfo.processInfo.systemUptime - failureExpiryStarted < 7 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            failureExpiryMonitor.setEnabled(false)
+            expect(failureOverlayDisplayed, "a newly confirmed failure produces temporary red feedback")
+            expect(failureOverlayRestored, "failed feedback restores the underlying display automatically after five seconds")
+            expect(activePollCountAtRestore == 1, "failure restoration is driven by its expiry timer without another Coolify poll")
             print(String(format: "Coolify schedule fixture latency: active %.1f ms; historical %.1f ms; peak concurrent GETs %d", activeDetectionMilliseconds, historicalDetectionMilliseconds, scheduleTransport.maximumConcurrentRequests))
             let measuredCPUStart = processCPUTime()
             let renderStart = ProcessInfo.processInfo.systemUptime
@@ -1779,6 +1924,7 @@ struct Stage2Checks {
         func snapshot(
             active: Int = 0,
             failed: Int = 0,
+            recentFailure: Int = 0,
             unknown: Int = 0,
             successUntil: Date? = nil,
             health: ExternalConnectionHealth = .fresh
@@ -1786,6 +1932,7 @@ struct Stage2Checks {
             CoolifyRadarSnapshot(
                 activeDeploymentCount: active,
                 unacknowledgedFailureCount: failed,
+                recentFailureCount: recentFailure,
                 unknownDeploymentCount: unknown,
                 recentSuccessUntil: successUntil,
                 lastSuccessfulSync: now,
@@ -1810,17 +1957,25 @@ struct Stage2Checks {
                "confirmed success shows the existing green artwork during its feedback window")
         expect(overlay([snapshot(active: 2, successUntil: successUntil)])?.visualState(now: now) == .deploying(2),
                "active deployments take priority over concurrent success feedback")
-        expect(overlay([snapshot(active: 2, failed: 1, successUntil: successUntil)])?.visualState(now: now) == .failed(1),
-               "unresolved failures take priority over active and successful deployments")
-        expect(overlay([snapshot(unknown: 1, successUntil: successUntil)])?.visualState(now: now) == .unknown,
-               "unknown deployment state never becomes green success feedback")
+        expect(overlay([snapshot(active: 2, recentFailure: 1, successUntil: successUntil)])?.visualState(now: now) == .deploying(2),
+               "confirmed active deployments take priority over concurrent terminal feedback")
+        expect(overlay([snapshot(recentFailure: 1, successUntil: successUntil)])?.visualState(now: now) == .failed(1),
+               "a newly verified failure takes priority over concurrent success feedback")
+        expect(snapshot(recentFailure: 1).blocksNonessentialOverlays,
+               "temporary verified failure feedback takes priority over other LCD overlays")
+        expect(overlay([snapshot(failed: 1)]) == nil,
+               "historical unacknowledged failures do not create global feedback")
+        expect(snapshot(failed: 1).visualState(now: now) == .failed(1),
+               "the configured Coolify display can retain its separate failure history")
+        expect(overlay([snapshot(unknown: 1, successUntil: successUntil)]) == nil,
+               "unknown deployment state cannot occupy the global overlay")
         expect(snapshot(unknown: 1, successUntil: successUntil).visualState(now: now) == .unknown,
                "the dedicated Coolify display never renders an unrelated unknown state as success")
         expect(overlay([snapshot(active: 1, successUntil: successUntil)])?.visualState(now: now) == .deploying(1),
                "active deployment takes priority over a concurrent verified success")
         expect(overlay([snapshot(successUntil: now)]) == nil, "expired success feedback restores the underlying display")
-        expect(overlay([snapshot(failed: 1, successUntil: successUntil)])?.visualState(now: now.addingTimeInterval(2)) == .failed(1),
-               "success remains recorded while an unresolved failure temporarily suppresses it")
+        expect(overlay([snapshot(recentFailure: 1, successUntil: successUntil)])?.visualState(now: now.addingTimeInterval(2)) == .failed(1),
+               "success remains recorded while a recent verified failure temporarily suppresses it")
         expect(overlay([snapshot(successUntil: successUntil)], at: now.addingTimeInterval(2))?.visualState(now: now.addingTimeInterval(2)) == .success,
                "a success suppressed by a higher-priority failure reappears if it is still within its lifetime")
         expect(overlay([snapshot(active: 1, successUntil: successUntil)], at: now.addingTimeInterval(2))?.visualState(now: now.addingTimeInterval(2)) == .deploying(1),
@@ -1908,8 +2063,10 @@ struct Stage2Checks {
             CoolifyDeploymentObservation(deploymentID: "unknown-next", applicationUUID: nil, lifecycle: .unknown, createdAt: now)
         ], at: now.addingTimeInterval(1))
         expect(state.recentSuccessUntil == now.addingTimeInterval(9), "an unrelated unknown outcome does not erase a verified success event")
-        expect(overlay([state.snapshot(health: .fresh)], at: now.addingTimeInterval(1))?.visualState(now: now.addingTimeInterval(1)) == .unknown,
-               "an unrelated unknown outcome suppresses success only at presentation time")
+        expect(overlay([state.snapshot(health: .fresh, now: now.addingTimeInterval(1))], at: now.addingTimeInterval(1)) == nil,
+               "an unrelated unknown outcome suppresses global success without occupying the overlay")
+        expect(state.snapshot(health: .fresh, now: now.addingTimeInterval(1)).visualState(now: now.addingTimeInterval(1)) == .unknown,
+               "the dedicated Coolify display can still identify an unrelated unknown outcome")
         var unknownOnlyState = CoolifyPersistedConnectionState()
         unknownOnlyState.apply([], at: now)
         unknownOnlyState.apply([
@@ -1932,13 +2089,15 @@ struct Stage2Checks {
         ], at: now.addingTimeInterval(3))
         expect(failureState.recentSuccessUntil == successExpiry,
                "an unrelated failed deployment does not invalidate a separately verified success")
-        expect(overlay([failureState.snapshot(health: .fresh)])?.visualState(now: now) == .failed(1),
+        expect(overlay([failureState.snapshot(health: .fresh, now: now.addingTimeInterval(3))])?.visualState(now: now.addingTimeInterval(3)) == .failed(1),
                "a concurrent failure suppresses success without deleting the success event")
         failureState.acknowledgeFailures(at: now.addingTimeInterval(4))
-        expect(overlay([failureState.snapshot(health: .fresh)], at: now.addingTimeInterval(4))?.visualState(now: now.addingTimeInterval(4)) == .success,
-               "a verified success becomes visible when a concurrent failure is acknowledged before expiry")
-        expect(overlay([failureState.snapshot(health: .fresh)], at: now.addingTimeInterval(7)) == nil,
-               "acknowledging a failure after success expiry does not replay the success event")
+        expect(overlay([failureState.snapshot(health: .fresh, now: now.addingTimeInterval(4))], at: now.addingTimeInterval(4))?.visualState(now: now.addingTimeInterval(4)) == .failed(1),
+               "acknowledgment does not dismiss or restart temporary failure feedback")
+        expect(overlay([failureState.snapshot(health: .fresh, now: now.addingTimeInterval(7))], at: now.addingTimeInterval(7))?.visualState(now: now.addingTimeInterval(7)) == .failed(1),
+               "failure feedback keeps its own five-second window after success expires")
+        expect(overlay([failureState.snapshot(health: .fresh, now: now.addingTimeInterval(9))], at: now.addingTimeInterval(9)) == nil,
+               "both terminal outcomes expire without requiring acknowledgment")
 
         var correctedState = CoolifyPersistedConnectionState()
         correctedState.apply([], at: now)

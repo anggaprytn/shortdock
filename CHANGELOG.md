@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 · Contextual Overlay Reliability — 2026-12-29
+
+- Keep global Coolify deployment feedback temporary: verified success and failure outcomes expire automatically, active deployments remain visible, and the latest configured artwork returns without another poll.
+- Keep historical failure records in Activity without replaying persisted failures after upgrade.
+- Show the same active global overlay in the software preview and on the configured LCD key.
+
 ## 0.3.0 · Contextual Intelligence — 2026-12-26
 
 - Add native Analog Clock and Calendar Dial artwork using the local macOS time, date, and timezone.

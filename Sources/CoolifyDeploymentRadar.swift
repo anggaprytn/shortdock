@@ -33,16 +33,36 @@ enum CoolifyDeploymentLifecycle: String, Codable, CaseIterable, Equatable, Senda
 struct CoolifyRadarSnapshot: Equatable, Sendable {
     let activeDeploymentCount: Int
     let unacknowledgedFailureCount: Int
+    let recentFailureCount: Int
     let unknownDeploymentCount: Int
     let recentSuccessUntil: Date?
     let lastSuccessfulSync: Date?
     let health: ExternalConnectionHealth
 
-    var blocksNonessentialOverlays: Bool { unacknowledgedFailureCount > 0 }
+    init(
+        activeDeploymentCount: Int,
+        unacknowledgedFailureCount: Int,
+        recentFailureCount: Int = 0,
+        unknownDeploymentCount: Int,
+        recentSuccessUntil: Date?,
+        lastSuccessfulSync: Date?,
+        health: ExternalConnectionHealth
+    ) {
+        self.activeDeploymentCount = activeDeploymentCount
+        self.unacknowledgedFailureCount = unacknowledgedFailureCount
+        self.recentFailureCount = recentFailureCount
+        self.unknownDeploymentCount = unknownDeploymentCount
+        self.recentSuccessUntil = recentSuccessUntil
+        self.lastSuccessfulSync = lastSuccessfulSync
+        self.health = health
+    }
+
+    var blocksNonessentialOverlays: Bool { unacknowledgedFailureCount > 0 || recentFailureCount > 0 }
 
     func visualState(now: Date = Date()) -> CoolifyRadarVisualState {
-        if unacknowledgedFailureCount > 0 { return .failed(unacknowledgedFailureCount) }
         if activeDeploymentCount > 0 { return .deploying(activeDeploymentCount) }
+        if recentFailureCount > 0 { return .failed(recentFailureCount) }
+        if unacknowledgedFailureCount > 0 { return .failed(unacknowledgedFailureCount) }
         if health == .unavailable { return .unavailable }
         if health == .stale { return .stale }
         if unknownDeploymentCount > 0 { return .unknown }
@@ -64,16 +84,17 @@ enum CoolifyGlobalDeploymentOverlayArbiter {
               snapshots.allSatisfy({ $0.health == .fresh }) else { return nil }
 
         let activeCount = snapshots.reduce(0) { $0 + $1.activeDeploymentCount }
-        let failureCount = snapshots.reduce(0) { $0 + $1.unacknowledgedFailureCount }
+        let recentFailureCount = snapshots.reduce(0) { $0 + $1.recentFailureCount }
         let unknownCount = snapshots.reduce(0) { $0 + $1.unknownDeploymentCount }
         let latestSuccess = snapshots.compactMap(\.recentSuccessUntil)
             .filter { $0 > now }
             .max()
         let confirmedSuccess = unknownCount == 0 ? latestSuccess : nil
-        guard failureCount > 0 || activeCount > 0 || unknownCount > 0 || confirmedSuccess != nil else { return nil }
+        guard recentFailureCount > 0 || activeCount > 0 || confirmedSuccess != nil else { return nil }
         return CoolifyRadarSnapshot(
             activeDeploymentCount: activeCount,
-            unacknowledgedFailureCount: failureCount,
+            unacknowledgedFailureCount: 0,
+            recentFailureCount: recentFailureCount,
             unknownDeploymentCount: unknownCount,
             recentSuccessUntil: confirmedSuccess,
             lastSuccessfulSync: snapshots.compactMap(\.lastSuccessfulSync).min(),
@@ -138,6 +159,9 @@ struct CoolifyTrackedDeployment: Codable, Equatable, Sendable {
     var lastObservedAt: Date
     // Optional to keep existing persisted archives readable.
     var terminalConfirmationPending: Bool? = nil
+    // Present only for a newly verified failed completion. Historical failures
+    // from older archives have no feedback deadline and are never replayed.
+    var terminalFeedbackUntil: Date? = nil
 }
 
 struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
@@ -148,11 +172,14 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
     var recentSuccessDeploymentID: String?
     var lastSuccessfulSync: Date?
 
-    func snapshot(health: ExternalConnectionHealth) -> CoolifyRadarSnapshot {
+    func snapshot(health: ExternalConnectionHealth, now: Date = Date()) -> CoolifyRadarSnapshot {
         CoolifyRadarSnapshot(
             activeDeploymentCount: deployments.values.filter { $0.lifecycle.isActive }.count,
             unacknowledgedFailureCount: deployments.values.filter {
                 $0.lifecycle == .failed && !$0.failureAcknowledged
+            }.count,
+            recentFailureCount: deployments.values.filter {
+                $0.lifecycle == .failed && ($0.terminalFeedbackUntil.map { $0 > now } ?? false)
             }.count,
             unknownDeploymentCount: deployments.values.filter { $0.lifecycle == .unknown }.count,
             recentSuccessUntil: recentSuccessUntil,
@@ -164,7 +191,8 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
     mutating func apply(
         _ observations: [CoolifyDeploymentObservation],
         at date: Date = Date(),
-        successFeedbackDurationSeconds: TimeInterval = 5
+        successFeedbackDurationSeconds: TimeInterval = 5,
+        failureFeedbackDurationSeconds: TimeInterval = 5
     ) {
         var unique: [String: CoolifyDeploymentObservation] = [:]
         for observation in observations where !observation.deploymentID.isEmpty {
@@ -220,7 +248,10 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
                 let transitionedFromActive = previous.lifecycle.isActive
                 let hasPostBaselineCreation = observation.createdAt.map { $0 > (baselineAt ?? date) }
                     ?? (previous.lastObservedAt > (baselineAt ?? date))
-                let isNotificationWorthy = transitionedFromActive || hasPostBaselineCreation
+                let isVerifiedTerminalOutcome = (observation.lifecycle == .succeeded || observation.lifecycle == .failed)
+                    && !observation.terminalConfirmationPending
+                let isNotificationWorthy = isVerifiedTerminalOutcome
+                    && (transitionedFromActive || hasPostBaselineCreation)
                 deployments[observation.deploymentID] = CoolifyTrackedDeployment(
                     id: observation.deploymentID,
                     applicationUUID: observation.applicationUUID ?? previous.applicationUUID,
@@ -228,7 +259,10 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
                     failureAcknowledged: observation.lifecycle == .failed && !isNotificationWorthy,
                     createdAt: observation.createdAt ?? previous.createdAt,
                     lastObservedAt: date,
-                    terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil
+                    terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil,
+                    terminalFeedbackUntil: observation.lifecycle == .failed && isNotificationWorthy
+                        ? date.addingTimeInterval(max(0, failureFeedbackDurationSeconds))
+                        : previous.terminalFeedbackUntil
                 )
                 if observation.lifecycle == .succeeded && isNotificationWorthy {
                     recentSuccessUntil = date.addingTimeInterval(max(0, successFeedbackDurationSeconds))
@@ -243,7 +277,12 @@ struct CoolifyPersistedConnectionState: Codable, Equatable, Sendable {
                     failureAcknowledged: observation.lifecycle == .failed && predatesBaseline,
                     createdAt: observation.createdAt,
                     lastObservedAt: date,
-                    terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil
+                    terminalConfirmationPending: observation.terminalConfirmationPending ? true : nil,
+                    terminalFeedbackUntil: observation.lifecycle == .failed
+                        && !observation.terminalConfirmationPending
+                        && !predatesBaseline
+                        ? date.addingTimeInterval(max(0, failureFeedbackDurationSeconds))
+                        : nil
                 )
                 if observation.lifecycle == .succeeded && !predatesBaseline {
                     recentSuccessUntil = date.addingTimeInterval(max(0, successFeedbackDurationSeconds))
@@ -710,7 +749,7 @@ final class CoolifyConnectionMonitor {
     private var applicationDiscoveryTaskID: UUID?
     private var historyReconciliationTask: Task<Void, Never>?
     private var historyReconciliationTaskID: UUID?
-    private var successExpiryTask: Task<Void, Never>?
+    private var terminalFeedbackExpiryTask: Task<Void, Never>?
     private var activeFailureCount = 0
     private var discoveryFailureCount = 0
     private var historyFailureCount = 0
@@ -849,7 +888,11 @@ final class CoolifyConnectionMonitor {
                 )
                 guard ownsActiveTask(taskID) else { return }
                 terminalLookupCursor = observation.nextTerminalLookupCursor ?? 0
-                state.apply(observation.deployments, successFeedbackDurationSeconds: successFeedbackDurationSeconds)
+                state.apply(
+                    observation.deployments,
+                    successFeedbackDurationSeconds: successFeedbackDurationSeconds,
+                    failureFeedbackDurationSeconds: 5
+                )
                 let statePersisted = persistState()
                 activeFailureCount = 0
                 pollCount += 1
@@ -859,7 +902,7 @@ final class CoolifyConnectionMonitor {
                     message: statusMessage(statePersisted: statePersisted),
                     lastPollMilliseconds: observation.durationMilliseconds
                 )
-                scheduleSuccessExpiry()
+                scheduleTerminalFeedbackExpiry()
             } catch is CancellationError {
                 return
             } catch {
@@ -933,7 +976,11 @@ final class CoolifyConnectionMonitor {
                 )
                     .reconcileHistory(applicationUUIDs: applicationUUIDs, token: token)
                 guard ownsHistoryTask(taskID) else { return }
-                state.apply(observation.deployments, successFeedbackDurationSeconds: successFeedbackDurationSeconds)
+                state.apply(
+                    observation.deployments,
+                    successFeedbackDurationSeconds: successFeedbackDurationSeconds,
+                    failureFeedbackDurationSeconds: 5
+                )
                 let statePersisted = persistState()
                 historyFailureCount = 0
                 historyCoverageIncompleteApplicationCount = observation.incompleteApplicationUUIDs.count
@@ -943,7 +990,7 @@ final class CoolifyConnectionMonitor {
                     message: statusMessage(statePersisted: statePersisted),
                     lastPollMilliseconds: observation.durationMilliseconds
                 )
-                scheduleSuccessExpiry()
+                scheduleTerminalFeedbackExpiry()
             } catch is CancellationError {
                 return
             } catch {
@@ -1022,16 +1069,22 @@ final class CoolifyConnectionMonitor {
         }
     }
 
-    private func scheduleSuccessExpiry() {
-        successExpiryTask?.cancel()
-        guard let expiresAt = state.recentSuccessUntil, expiresAt > Date() else { return }
-        successExpiryTask = Task { @MainActor [weak self] in
+    private func scheduleTerminalFeedbackExpiry() {
+        terminalFeedbackExpiryTask?.cancel()
+        let now = Date()
+        let expiresAt = ([state.recentSuccessUntil].compactMap { $0 }
+            + state.deployments.values.compactMap(\.terminalFeedbackUntil))
+            .filter { $0 > now }
+            .min()
+        guard let expiresAt else { return }
+        terminalFeedbackExpiryTask = Task { @MainActor [weak self] in
             let delay = max(0, expiresAt.timeIntervalSinceNow)
             do {
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             } catch { return }
-            guard let self, self.state.recentSuccessUntil == expiresAt else { return }
+            guard let self, !Task.isCancelled else { return }
             self.publish(health: self.snapshot.health, message: self.summary.message, lastPollMilliseconds: self.summary.lastPollMilliseconds)
+            self.scheduleTerminalFeedbackExpiry()
         }
     }
 

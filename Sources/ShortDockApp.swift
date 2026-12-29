@@ -329,7 +329,8 @@ struct MainView: View {
                             agentRadarImage: model.agentRadarPreview,
                             showsAgentRadar: control.display == .agentRadar && model.agentRadarHasActivity,
                             liveTileImage: model.liveTilePreview(for: control),
-                            showsLiveTile: model.liveTileSourceKey(for: control) != nil,
+                            showsLiveTile: model.liveTileSourceKey(for: control) != nil
+                                || model.isGlobalCoolifyOverlayVisible(for: control),
                             side: tileSide
                         ) {
                             model.selectControl(id)

@@ -450,6 +450,11 @@ final class AppModel: ObservableObject {
     }
 
     func liveTilePreview(for control: ControlProfile) -> NSImage? {
+        if let keyNumber = Int(control.id.dropFirst(3)),
+           (1...6).contains(keyNumber),
+           let overlay = globalCoolifyOverlayBitmap(for: keyNumber) {
+            return Self.image(from: overlay)
+        }
         guard let key = liveTileSourceKey(for: control) else { return nil }
         if key == .spotifyNowPlaying {
             let state = liveTileStates[key] ?? .unavailable
@@ -486,6 +491,12 @@ final class AppModel: ObservableObject {
             )
         }
         return liveTilePreviews[key]
+    }
+
+    func isGlobalCoolifyOverlayVisible(for control: ControlProfile) -> Bool {
+        guard let keyNumber = Int(control.id.dropFirst(3)),
+              (1...6).contains(keyNumber) else { return false }
+        return globalCoolifyOverlayBitmap(for: keyNumber) != nil
     }
 
     var spotifyNowPlayingSnapshot: SpotifyNowPlayingSnapshot? {
@@ -1921,6 +1932,15 @@ final class AppModel: ObservableObject {
             snapshots: snapshots,
             now: now
         )
+    }
+
+    private func globalCoolifyOverlayBitmap(for key: Int) -> NSBitmapImageRep? {
+        guard CoolifyGlobalDeploymentOverlayArbiter.targetsKey(
+            key,
+            enabled: globalCoolifyDeploymentOverlay.isEnabled,
+            targetKey: globalCoolifyDeploymentOverlay.targetKey
+        ), let snapshot = activeGlobalCoolifyOverlaySnapshot() else { return nil }
+        return CoolifyDeploymentRadarRenderer.makeBitmap(snapshot: snapshot)
     }
 
     private func isGlobalCoolifyOverlayTarget(_ slot: LCDArtworkSlot) -> Bool {

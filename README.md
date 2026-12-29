@@ -27,7 +27,7 @@ Native macOS. Local-first. Open source.
 ## Feedback
 
 - Analog Clock and Calendar Dial display local macOS time and date on an LCD key.
-- Contextual deployment and control overlays restore the latest configured artwork when feedback ends.
+- Show temporary Coolify completion feedback and active deployment status, then restore the latest configured artwork automatically.
 - Show agent activity, telemetry, Spotify, and custom Live Tiles as adaptive LCD artwork.
 
 ## Control
@@ -61,7 +61,7 @@ ShortDock is a native Swift app using AppKit, SwiftUI, Core Audio, and IOKit HID
 - [Coolify polling, lifecycle detection, and API limitations](docs/coolify-deployment-radar.md)
 - [Device protocol and hardware notes](docs/PROTOCOL.md)
 - [Source provenance](docs/PROVENANCE.md)
-- [v0.3.0 release notes](https://github.com/anggaprytn/shortdock/releases/tag/v0.3.0)
+- [v0.3.1 release notes](https://github.com/anggaprytn/shortdock/releases/tag/v0.3.1)
 - [MIT License](LICENSE)
 
 Protocol research references: [mirajazz](https://github.com/4ndv/mirajazz), [OpenDeck AKP03 / Mirabox N3](https://github.com/4ndv/opendeck-akp03), and [AJAZZ AKP03 protocol notes](https://github.com/Aiacos/ajazz-control-center/blob/develop/docs/protocols/streamdeck/akp03.md). Contributions are welcome; run `zsh ./Tools/verify-stage2.sh` before submitting code changes.
