@@ -2,44 +2,33 @@
 
 **A physical interface for the agentic computing era.**
 
-As software becomes increasingly autonomous, human-computer interaction is shifting from direct execution toward intent, supervision, and intervention.
+As software becomes autonomous, human-computer interaction must evolve beyond windows, tabs, and notifications.
 
-ShortDock brings that interaction into the physical world.
+ShortDock brings agents, infrastructure, automation, and ambient intelligence into a physical control surface. Information becomes glanceable. Execution becomes tactile. Feedback becomes contextual.
 
-Observe agent sessions. Execute workflows. Monitor systems. Switch contexts. Stay in control without constantly returning to a screen.
+Less screen switching. More awareness. Direct control.
 
-Native macOS. Local-first. Open source.
+![ShortDock product visualization](docs/assets/shortdock.jpeg)
 
-![ShortDock macOS control surface preview](docs/assets/shortdock.jpeg)
+*Product visualization. This is an illustrative rendering, not an unmodified application screenshot.*
 
-*Product interface preview. It illustrates the software and is not evidence of physical hardware validation.*
+## Built for a different kind of computing
 
-## Awareness
+- **Awareness.** See agent activity, system health, and infrastructure state at a glance.
+- **Execution.** Trigger applications, commands, and workflows through physical controls.
+- **Intelligence.** Transform live data into persistent, glanceable displays.
+- **Context.** Surface meaningful events temporarily, then restore the underlying interface.
+- **Ownership.** Native, local-first, extensible, and independent of proprietary vendor software.
 
-- Follow current Herdr agent status, keeping current blocked and failed sessions visible while historical failures leave the live radar.
-- Follow AI usage, system, and network signals from the control surface.
-- Keep Coolify deployment awareness available across pages without switching the active page.
+## Philosophy
 
-## Execution
+Software should expand human agency, not demand more human attention.
 
-- Launch applications, run shell commands, and send keyboard shortcuts.
-- Configure physical buttons and rotary actions across pages and profiles.
-
-## Feedback
-
-- Analog Clock and Calendar Dial display local macOS time and date on an LCD key.
-- Show temporary Coolify completion feedback and active deployment status, then restore the latest configured artwork automatically.
-- Show agent activity, telemetry, Spotify, and custom Live Tiles as adaptive LCD artwork.
-
-## Control
-
-- Configure each key's **Action** and **Display** independently on every page.
-- Use native macOS integration and direct USB HID communication.
-- Keep profiles and settings local, export portable backups, and store external API credentials in macOS Keychain.
+ShortDock explores a future where the physical interface evolves alongside the intelligence behind it.
 
 ## Getting started
 
-ShortDock requires an Apple Silicon Mac running macOS 14 or later and the Xcode Command Line Tools. The repository distributes source; there is no prebuilt macOS app.
+ShortDock is distributed as source; this repository does not include a prebuilt macOS app. It requires an Apple Silicon Mac running macOS 14 or later and the Xcode Command Line Tools.
 
 ```sh
 git clone https://github.com/anggaprytn/shortdock.git
@@ -48,21 +37,24 @@ zsh ./build-app.sh build/ShortDock.app
 open build/ShortDock.app
 ```
 
-This creates an ad-hoc signed development build under `build/`. To prepare an installed bundle, `build-app.sh` uses a valid local Apple Development signing identity.
+The script creates an ad-hoc signed development build under `build/`.
 
-## Hardware and architecture
+## Hardware compatibility
 
-ShortDock targets the Mirabox Stream Dock N3 (`VID:PID 6603:1003`). Six LCD keys have been observed on the connected unit. Lower buttons and rotary control codes are implemented from community protocol notes but have not been physically exercised on this unit. The N3 does not acknowledge image rendering, so an accepted HID write does not confirm what appears on its display.
+The current target is the Mirabox Stream Dock N3 (`VID:PID 6603:1003`). Six LCD keys have been exercised. Lower buttons and rotary controls are implemented but have not been physically exercised. The device does not acknowledge image writes, so ShortDock cannot confirm what appears on its displays. [Protocol and hardware notes](docs/PROTOCOL.md)
 
-ShortDock is a native Swift app using AppKit, SwiftUI, Core Audio, and IOKit HID. Agent Radar reads Herdr Core's current session snapshot and event stream, persists status history separately, and drops stale and removed sessions from its live projection. Tokens Today runs the local Tokscale CLI in offline mode; neither tool is bundled. Spotify uses macOS AppleScript, Coolify uses read-only HTTPS requests, and optional network tiles probe a configured host. Profiles and connection settings stay on the Mac. External API tokens are stored in Keychain and excluded from portable backups. User-configured shell commands run as the signed-in macOS user. Keyboard shortcuts require Accessibility permission, and Spotify may request Automation access.
+## Architecture and extensibility
 
-## Technical notes and contribution
+ShortDock is a native Swift app that communicates directly with USB HID. Custom Live Tiles expose a small JSON contract for local commands. Herdr Core and Tokscale are optional local integrations; neither is bundled.
 
-- [Live Tile contract and provider details](docs/live-tiles.md)
-- [Coolify polling, lifecycle detection, and API limitations](docs/coolify-deployment-radar.md)
-- [Device protocol and hardware notes](docs/PROTOCOL.md)
+- [Live Tile contract and providers](docs/live-tiles.md)
+- [Coolify integration and API limits](docs/coolify-deployment-radar.md)
 - [Source provenance](docs/PROVENANCE.md)
-- [v0.3.2 release notes](https://github.com/anggaprytn/shortdock/releases/tag/v0.3.2)
-- [MIT License](LICENSE)
 
-Protocol research references: [mirajazz](https://github.com/4ndv/mirajazz), [OpenDeck AKP03 / Mirabox N3](https://github.com/4ndv/opendeck-akp03), and [AJAZZ AKP03 protocol notes](https://github.com/Aiacos/ajazz-control-center/blob/develop/docs/protocols/streamdeck/akp03.md). Contributions are welcome; run `zsh ./Tools/verify-stage2.sh` before submitting code changes.
+## Security and local configuration
+
+Profiles and connection settings stay on the Mac. External API credentials are stored in macOS Keychain and excluded from portable backups. User-configured commands run as the signed-in macOS user; keyboard shortcuts may require Accessibility authorization. For Coolify, use a dedicated read-only token.
+
+## License
+
+ShortDock is released under the [MIT License](LICENSE).
