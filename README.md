@@ -16,7 +16,8 @@ Native macOS. Local-first. Open source.
 
 ## Awareness
 
-- Follow agent activity, AI usage, and system and network signals from the control surface.
+- Follow current Herdr agent status, keeping current blocked and failed sessions visible while historical failures leave the live radar.
+- Follow AI usage, system, and network signals from the control surface.
 - Keep Coolify deployment awareness available across pages without switching the active page.
 
 ## Execution
@@ -53,7 +54,7 @@ This creates an ad-hoc signed development build under `build/`. To prepare an in
 
 ShortDock targets the Mirabox Stream Dock N3 (`VID:PID 6603:1003`). Six LCD keys have been observed on the connected unit. Lower buttons and rotary control codes are implemented from community protocol notes but have not been physically exercised on this unit. The N3 does not acknowledge image rendering, so an accepted HID write does not confirm what appears on its display.
 
-ShortDock is a native Swift app using AppKit, SwiftUI, Core Audio, and IOKit HID. Agent Radar reads the local Herdr Core event stream, and Tokens Today runs the local Tokscale CLI in offline mode; neither tool is bundled. Spotify uses macOS AppleScript, Coolify uses read-only HTTPS requests, and optional network tiles probe a configured host. Profiles and connection settings stay on the Mac. External API tokens are stored in Keychain and excluded from portable backups. User-configured shell commands run as the signed-in macOS user. Keyboard shortcuts require Accessibility permission, and Spotify may request Automation access.
+ShortDock is a native Swift app using AppKit, SwiftUI, Core Audio, and IOKit HID. Agent Radar reads Herdr Core's current session snapshot and event stream, persists status history separately, and drops stale and removed sessions from its live projection. Tokens Today runs the local Tokscale CLI in offline mode; neither tool is bundled. Spotify uses macOS AppleScript, Coolify uses read-only HTTPS requests, and optional network tiles probe a configured host. Profiles and connection settings stay on the Mac. External API tokens are stored in Keychain and excluded from portable backups. User-configured shell commands run as the signed-in macOS user. Keyboard shortcuts require Accessibility permission, and Spotify may request Automation access.
 
 ## Technical notes and contribution
 
@@ -61,7 +62,7 @@ ShortDock is a native Swift app using AppKit, SwiftUI, Core Audio, and IOKit HID
 - [Coolify polling, lifecycle detection, and API limitations](docs/coolify-deployment-radar.md)
 - [Device protocol and hardware notes](docs/PROTOCOL.md)
 - [Source provenance](docs/PROVENANCE.md)
-- [v0.3.1 release notes](https://github.com/anggaprytn/shortdock/releases/tag/v0.3.1)
+- [v0.3.2 release notes](https://github.com/anggaprytn/shortdock/releases/tag/v0.3.2)
 - [MIT License](LICENSE)
 
 Protocol research references: [mirajazz](https://github.com/4ndv/mirajazz), [OpenDeck AKP03 / Mirabox N3](https://github.com/4ndv/opendeck-akp03), and [AJAZZ AKP03 protocol notes](https://github.com/Aiacos/ajazz-control-center/blob/develop/docs/protocols/streamdeck/akp03.md). Contributions are welcome; run `zsh ./Tools/verify-stage2.sh` before submitting code changes.

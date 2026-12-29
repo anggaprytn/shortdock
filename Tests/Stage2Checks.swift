@@ -297,6 +297,7 @@ struct Stage2Checks {
         testTokscaleCommandFailureAndMissingDependency()
         testLiveTileMonitorDoesNotOverlapRefreshes()
         testTokensTodayArtworkStateAndBlackBackground()
+        testAgentRadarCurrentStateProjection()
         testAgentRadarJPEGPipelineOrientation()
         testArtworkOrientationThroughJPEGPipeline()
         testShellExitAndTimeout()
@@ -3733,6 +3734,171 @@ struct Stage2Checks {
                 && abs(expected.blueComponent - actual.blueComponent) < 0.25
             expect(matches, "JPEG clockwise correction preserves the \(name) preview slot")
         }
+    }
+
+    @MainActor
+    private static func testAgentRadarCurrentStateProjection() {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ShortDock-AgentRadar-checks-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let archiveURL = root.appendingPathComponent("AgentRadar.json")
+        let store = AgentRadarStore(archiveURL: archiveURL)
+        let workers = (0..<9).map { index in
+            radarSource("worker-\(index)", state: .running, revision: "working-1")
+        }
+        let historicalFailures = (0..<3).map { index in
+            radarSource("old-failure-\(index)", state: .failed, revision: "error-1")
+        }
+        let idleSessions = (0..<17).map { index in
+            radarSource("idle-\(index)", state: .unknown)
+        }
+
+        store.apply(.snapshot(workers + historicalFailures + idleSessions))
+        let beforeReconciliation = store.displayFrame()
+        let priorDots = beforeReconciliation.slots.compactMap { $0 }
+        expect(store.sessionCount == 29 && store.hiddenSessionCount == 20, "Agent Radar reproduces 29 tracked sessions with 20 hidden")
+        expect(priorDots.filter { $0.state == .running }.count == 6, "three current failures displace three of nine workers before reconciliation")
+        expect(priorDots.filter { $0.state == .failed }.count == 3, "current failures remain visible above working sessions")
+
+        store.apply(.snapshot(workers + idleSessions))
+        let reconciled = store.displayFrame()
+        let reconciledDots = reconciled.slots.compactMap { $0 }
+        expect(reconciledDots.count == 9 && reconciledDots.allSatisfy { $0.state == .running }, "nine working agents fill the radar after absent historical failures are reconciled")
+        expect(store.hiddenSessionCount == 17, "non-actionable idle sessions remain behind the nine working agents")
+        let recentlyCompleted = radarSource("recently-completed", state: .completed, revision: "done-1")
+        store.apply(.snapshot(workers + idleSessions + [recentlyCompleted]))
+        let workersAheadOfCompletion = store.displayFrame()
+        expect(workersAheadOfCompletion.slots.compactMap { $0 }.allSatisfy { $0.state == .running }, "temporary completion feedback does not displace nine working agents")
+        expect(store.hiddenSessionCount == 18, "completed feedback remains bounded and hidden behind nine working agents")
+        let savedArchive = readAgentRadarArchive(at: archiveURL)
+        expect(savedArchive?.history.filter { $0.state == .failed }.count == 3, "reconciled failure events remain in persistent history")
+        expect(savedArchive?.sessions.contains { $0.state == .failed } == false, "historical failures are excluded from the current session projection")
+
+        let legacyURL = root.appendingPathComponent("Legacy.json")
+        let legacyID = "legacy-failure"
+        let legacySession = AgentRadarSession(
+            id: legacyID,
+            state: .failed,
+            kind: nil,
+            signalID: "\(legacyID)|failed|status-old|",
+            acknowledgedSignalID: nil,
+            reviewedSignalID: nil,
+            resolvedSignalID: nil,
+            completedUntil: nil,
+            changedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            sourceIsLive: false,
+            isRelevant: true,
+            updatedAt: Date(timeIntervalSince1970: 1_800_000_001)
+        )
+        guard let encodedLegacy = try? JSONEncoder().encode(AgentRadarArchive(sessions: [legacySession])),
+              var legacyObject = (try? JSONSerialization.jsonObject(with: encodedLegacy)) as? [String: Any] else {
+            expect(false, "legacy Agent Radar archive fixture encodes")
+            return
+        }
+        legacyObject.removeValue(forKey: "history")
+        guard let legacyData = try? JSONSerialization.data(withJSONObject: legacyObject) else {
+            expect(false, "legacy Agent Radar archive fixture removes the new history field")
+            return
+        }
+        try? legacyData.write(to: legacyURL, options: .atomic)
+        let migrated = AgentRadarStore(archiveURL: legacyURL)
+        expect(migrated.displayFrame().isEmpty, "an archived legacy failure waits for authoritative state before taking a slot")
+        migrated.apply(.snapshot([radarSource("legacy-session-now-working", state: .running, revision: "working-1")]))
+        expect(readAgentRadarArchive(at: legacyURL)?.history.contains { $0.sessionID == legacyID && $0.state == .failed } == true, "legacy failure records migrate into independent persistent history")
+
+        let recoveryURL = root.appendingPathComponent("Recovery.json")
+        let recovery = AgentRadarStore(archiveURL: recoveryURL)
+        let recoveredID = "recovered-session"
+        recovery.apply(.snapshot([radarSource(recoveredID, state: .failed, revision: "error-1")]))
+        expect(recovery.displayFrame().slots.compactMap { $0 }.contains { $0.sessionID == recoveredID && $0.state == .failed }, "a current failed session is visible")
+        recovery.apply(.event(.upsert(radarSource(recoveredID, state: .running, revision: "working-2"))))
+        expect(recovery.displayFrame().slots.compactMap { $0 }.contains { $0.sessionID == recoveredID && $0.state == .running }, "a recovered session immediately projects its current working state")
+        expect(readAgentRadarArchive(at: recoveryURL)?.history.map(\.state).contains(.failed) == true, "recovery keeps the earlier failure in independent history")
+
+        let concurrencyURL = root.appendingPathComponent("Concurrency.json")
+        let concurrency = AgentRadarStore(archiveURL: concurrencyURL)
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let concurrentWorkers = (0..<12).map { index in
+            radarSource("parallel-\(String(format: "%02d", index))", state: .running, revision: "working-1", changedAt: timestamp)
+        }
+        concurrency.apply(.snapshot(concurrentWorkers))
+        let initialConcurrentFrame = concurrency.displayFrame()
+        let initialConcurrentIDs = initialConcurrentFrame.slots.compactMap { $0 }.map(\.sessionID)
+        expect(initialConcurrentIDs.count == 9 && Set(initialConcurrentIDs).count == 9, "more than nine concurrent agents produce nine distinct visible dots")
+        expect(concurrency.hiddenSessionCount == 3, "agents beyond nine are counted as hidden")
+        let stablePrefix = Array(initialConcurrentFrame.slots.prefix(7).compactMap { $0?.sessionID })
+
+        let failedID = "parallel-failure"
+        let blockedID = "parallel-blocked"
+        concurrency.apply(.event(.upsert(radarSource(failedID, state: .failed, revision: "error-1", changedAt: timestamp))))
+        concurrency.apply(.event(.upsert(radarSource(blockedID, state: .attention, revision: "blocked-1", kind: "permission", changedAt: timestamp))))
+        let actionableFrame = concurrency.displayFrame()
+        let actionableDots = actionableFrame.slots.compactMap { $0 }
+        expect(actionableDots.contains { $0.sessionID == failedID && $0.state == .failed }, "a current failed session stays visible with more than nine active agents")
+        expect(actionableDots.contains { $0.sessionID == blockedID && $0.state == .attention }, "a current blocked session stays visible with more than nine active agents")
+        expect(actionableDots.filter { $0.state == .running }.count == 7, "active failures displace only the lowest-priority working sessions")
+        expect(Array(actionableFrame.slots.prefix(7).compactMap { $0?.sessionID }) == stablePrefix, "existing visible sessions keep their slot positions when actionable sessions arrive")
+        concurrency.acknowledgeVisibleActionable(in: actionableFrame)
+        expect(concurrency.displayFrame().slots.compactMap { $0 }.filter { $0.sessionID == failedID || $0.sessionID == blockedID }.allSatisfy(\.acknowledged), "visible blocked and failed sessions accept acknowledgement")
+        concurrency.resolveVisibleFailures(in: concurrency.displayFrame())
+        expect(concurrency.displayFrame().slots.compactMap { $0 }.contains { $0.sessionID == failedID } == false, "a resolved current failure leaves the active projection")
+        concurrency.apply(.event(.removed(sessionID: blockedID)))
+        expect(concurrency.displayFrame().slots.compactMap { $0 }.contains { $0.sessionID == blockedID } == false, "a removed blocked session leaves the active projection")
+
+        let staleURL = root.appendingPathComponent("Stale.json")
+        let stale = AgentRadarStore(archiveURL: staleURL)
+        let staleFailure = radarSource("stale-failure", state: .failed, revision: "error-1")
+        stale.apply(.snapshot([staleFailure]))
+        stale.apply(.availability(connected: false))
+        expect(stale.displayFrame().isEmpty, "a disconnected provider does not leave stale failures in active slots")
+        stale.apply(.snapshot([staleFailure]))
+        expect(stale.displayFrame().slots.compactMap { $0 }.contains { $0.state == .failed }, "a reconnect snapshot restores a still-current failure")
+        stale.apply(.event(.removed(sessionID: staleFailure.id)))
+        expect(stale.displayFrame().isEmpty, "a removed failure no longer occupies a radar slot")
+        expect(readAgentRadarArchive(at: staleURL)?.history.contains { $0.state == .failed } == true, "removed failures remain available in persistent history")
+
+        let completionURL = root.appendingPathComponent("Completion.json")
+        let completion = AgentRadarStore(archiveURL: completionURL)
+        let completedID = "recent-completion"
+        let completed = radarSource(completedID, state: .completed, revision: "done-1")
+        completion.apply(.snapshot([completed]))
+        expect(completion.displayFrame().slots.compactMap { $0 }.contains { $0.state == .completed }, "recent completions receive temporary feedback")
+        completion.apply(.snapshot([]))
+        expect(completion.displayFrame().slots.compactMap { $0 }.contains { $0.state == .completed }, "completion feedback survives a missing terminal until its retention expires")
+        completion.apply(.event(.removed(sessionID: completedID)))
+        expect(completion.displayFrame().isEmpty, "an explicitly removed completion no longer occupies a radar slot")
+        let expiredURL = root.appendingPathComponent("Expired.json")
+        let expired = AgentRadarStore(archiveURL: expiredURL)
+        expired.apply(.snapshot([radarSource("expired-completion", state: .completed, revision: "done-old", changedAt: Date().addingTimeInterval(-16 * 60))]))
+        expect(expired.displayFrame().isEmpty, "expired completion feedback no longer occupies a radar slot")
+        expect(readAgentRadarArchive(at: expiredURL)?.history.contains { $0.state == .completed } == true, "expired completion history remains independent from display feedback")
+    }
+
+    private static func radarSource(
+        _ id: String,
+        state: AgentRadarState,
+        revision: String? = nil,
+        kind: String? = nil,
+        changedAt: Date? = Date(),
+        isLive: Bool = true,
+        isRelevant: Bool = true
+    ) -> AgentRadarSourceSession {
+        AgentRadarSourceSession(
+            id: id,
+            state: state,
+            kind: kind,
+            revision: revision,
+            changedAt: changedAt,
+            isLive: isLive,
+            isRelevant: isRelevant
+        )
+    }
+
+    private static func readAgentRadarArchive(at url: URL) -> AgentRadarArchive? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(AgentRadarArchive.self, from: data)
     }
 
     private static func strongestPixel(

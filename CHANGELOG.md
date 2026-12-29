@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2 · Agent Radar Reliability — 2026-12-29
+
+- Project current Agent Radar state from Herdr Core snapshots and lifecycle events, so a recovered session reflects its latest status and stale or removed sessions leave the live display.
+- Keep current blocked and failed sessions visible ahead of working agents; historical failures no longer occupy live radar slots.
+- Persist status history separately from the current projection and keep completed-session feedback temporary.
+
 ## 0.3.1 · Contextual Overlay Reliability — 2026-12-29
 
 - Keep global Coolify deployment feedback temporary: verified success and failure outcomes expire automatically, active deployments remain visible, and the latest configured artwork returns without another poll.

@@ -65,8 +65,34 @@ struct AgentRadarSession: Codable, Identifiable, Equatable {
     var updatedAt: Date
 }
 
+struct AgentRadarHistoryEvent: Codable, Identifiable, Equatable {
+    var id: String
+    var sessionID: String
+    var state: AgentRadarState
+    var kind: String?
+    var signalID: String
+    var occurredAt: Date
+}
+
 struct AgentRadarArchive: Codable {
     var sessions: [AgentRadarSession]
+    var history: [AgentRadarHistoryEvent]
+
+    init(sessions: [AgentRadarSession], history: [AgentRadarHistoryEvent] = []) {
+        self.sessions = sessions
+        self.history = history
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessions
+        case history
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessions = try container.decode([AgentRadarSession].self, forKey: .sessions)
+        history = try container.decodeIfPresent([AgentRadarHistoryEvent].self, forKey: .history) ?? []
+    }
 }
 
 enum AgentRadarArchiveValidator {
@@ -75,10 +101,19 @@ enum AgentRadarArchiveValidator {
         guard archive.sessions.count <= 20_000 else {
             throw ConfigurationStorageError.invalidProfile("the Agent Radar archive contains too many sessions")
         }
+        guard archive.history.count <= 100_000 else {
+            throw ConfigurationStorageError.invalidProfile("the Agent Radar history contains too many events")
+        }
         var identifiers = Set<String>()
         for session in archive.sessions {
             guard !session.id.isEmpty, identifiers.insert(session.id).inserted else {
                 throw ConfigurationStorageError.invalidProfile("the Agent Radar archive contains an empty or duplicate session ID")
+            }
+        }
+        var eventIdentifiers = Set<String>()
+        for event in archive.history {
+            guard !event.id.isEmpty, eventIdentifiers.insert(event.id).inserted else {
+                throw ConfigurationStorageError.invalidProfile("the Agent Radar history contains an empty or duplicate event ID")
             }
         }
     }
@@ -93,21 +128,23 @@ final class AgentRadarStore: ObservableObject {
 
     private let archiveURL: URL
     private var sessions: [String: AgentRadarSession]
+    private var history: [String: AgentRadarHistoryEvent]
     private var archiveWritesBlocked = false
     private(set) var persistenceIssue: String?
     var onPersistenceIssue: ((String) -> Void)?
     private var slotAssignments = Array<String?>(repeating: nil, count: 9)
     private let completedRetention: TimeInterval = 15 * 60
 
-    init() {
+    init(archiveURL: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let directory = support.appendingPathComponent("ShortDock", isDirectory: true)
-        let archiveFileURL = directory.appendingPathComponent("AgentRadar.json")
-        archiveURL = archiveFileURL
+        let archiveFileURL = archiveURL ?? directory.appendingPathComponent("AgentRadar.json")
+        let archiveDirectory = archiveFileURL.deletingLastPathComponent()
+        self.archiveURL = archiveFileURL
         var archive: AgentRadarArchive?
         if FileManager.default.fileExists(atPath: archiveFileURL.path) {
             do {
-                let data = try ConfigurationFileLock.withExclusiveLock(rootURL: directory) {
+                let data = try ConfigurationFileLock.withExclusiveLock(rootURL: archiveDirectory) {
                     try Data(contentsOf: archiveFileURL)
                 }
                 try AgentRadarArchiveValidator.validate(data)
@@ -117,7 +154,20 @@ final class AgentRadarStore: ObservableObject {
                 persistenceIssue = "Agent Radar history could not be read and will not be replaced. \(error.localizedDescription)"
             }
         }
-        sessions = (archive?.sessions ?? []).reduce(into: [:]) { $0[$1.id] = $1 }
+        sessions = [:]
+        history = (archive?.history ?? []).reduce(into: [:]) { $0[$1.id] = $1 }
+        for session in archive?.sessions ?? [] {
+            guard let signalID = session.signalID else { continue }
+            recordHistory(
+                sessionID: session.id,
+                state: session.state,
+                kind: session.kind,
+                signalID: signalID,
+                occurredAt: session.changedAt ?? session.updatedAt
+            )
+        }
+        sessions = (archive?.sessions ?? []).filter { $0.state == .completed }
+            .reduce(into: [:]) { $0[$1.id] = $1 }
         pruneExpiredCompletions()
         updateCount()
     }
@@ -127,11 +177,7 @@ final class AgentRadarStore: ObservableObject {
         case .availability(let connected):
             isConnected = connected
             if !connected {
-                for id in Array(sessions.keys) {
-                    guard var session = sessions[id] else { continue }
-                    session.sourceIsLive = false
-                    sessions[id] = session
-                }
+                sessions = sessions.filter { $0.value.state == .completed }
             }
         case .heartbeat:
             isConnected = true
@@ -150,6 +196,7 @@ final class AgentRadarStore: ObservableObject {
 
     func displayFrame() -> AgentRadarFrame {
         pruneExpiredCompletions()
+        updateCount()
         let candidates = sessions.values
             .filter(isDisplayable)
             .sorted(by: precedes)
@@ -221,7 +268,19 @@ final class AgentRadarStore: ObservableObject {
             try AgentRadarArchiveValidator.validate(data)
             return try JSONDecoder().decode(AgentRadarArchive.self, from: data)
         }
-        sessions = (archive?.sessions ?? []).reduce(into: [:]) { $0[$1.id] = $1 }
+        history = (archive?.history ?? []).reduce(into: [:]) { $0[$1.id] = $1 }
+        for session in archive?.sessions ?? [] {
+            guard let signalID = session.signalID else { continue }
+            recordHistory(
+                sessionID: session.id,
+                state: session.state,
+                kind: session.kind,
+                signalID: signalID,
+                occurredAt: session.changedAt ?? session.updatedAt
+            )
+        }
+        sessions = (archive?.sessions ?? []).filter { $0.state == .completed }
+            .reduce(into: [:]) { $0[$1.id] = $1 }
         archiveWritesBlocked = false
         persistenceIssue = nil
         pruneExpiredCompletions()
@@ -232,21 +291,11 @@ final class AgentRadarStore: ObservableObject {
         let previous = sessions
         var reconciled: [String: AgentRadarSession] = [:]
 
-        for source in sources {
-            if let old = previous[source.id],
-               source.state == .unknown,
-               old.state == .completed || old.state == .failed,
-               !isExpired(old) {
-                var retained = old
-                retained.sourceIsLive = source.isLive
-                retained.updatedAt = Date()
-                reconciled[source.id] = retained
-                continue
-            }
+        for source in sources where source.isRelevant {
             reconciled[source.id] = projectedSession(source, previous: previous[source.id])
         }
 
-        for (id, old) in previous where old.state == .completed || old.state == .failed {
+        for (id, old) in previous where old.state == .completed {
             if reconciled[id] == nil && !isExpired(old) { reconciled[id] = old }
         }
         sessions = reconciled
@@ -259,15 +308,7 @@ final class AgentRadarStore: ObservableObject {
                 sessions.removeValue(forKey: source.id)
                 return
             }
-            if let old = sessions[source.id], source.state == .unknown,
-               old.state == .completed || old.state == .failed, !isExpired(old) {
-                var retained = old
-                retained.sourceIsLive = source.isLive
-                retained.updatedAt = Date()
-                sessions[source.id] = retained
-            } else {
-                sessions[source.id] = projectedSession(source, previous: sessions[source.id])
-            }
+            sessions[source.id] = projectedSession(source, previous: sessions[source.id])
         case .lost(let id):
             guard var session = sessions[id] else { return }
             if session.state != .completed && session.state != .failed { session.state = .unknown }
@@ -283,13 +324,7 @@ final class AgentRadarStore: ObservableObject {
             session.updatedAt = Date()
             sessions[id] = session
         case .removed(let id):
-            if let existing = sessions[id], existing.state == .completed || existing.state == .failed, !isExpired(existing) {
-                var retained = existing
-                retained.sourceIsLive = false
-                sessions[id] = retained
-            } else {
-                sessions.removeValue(forKey: id)
-            }
+            sessions.removeValue(forKey: id)
         }
     }
 
@@ -318,6 +353,15 @@ final class AgentRadarStore: ObservableObject {
                     ?? now.addingTimeInterval(completedRetention)
         } else {
             completedUntil = nil
+        }
+        if let signalID {
+            recordHistory(
+                sessionID: source.id,
+                state: state,
+                kind: source.kind,
+                signalID: signalID,
+                occurredAt: source.changedAt ?? now
+            )
         }
         return AgentRadarSession(
             id: source.id,
@@ -357,11 +401,11 @@ final class AgentRadarStore: ObservableObject {
 
     private func priority(_ session: AgentRadarSession) -> Int {
         switch session.state {
-        case .failed: return session.resolvedSignalID == session.signalID ? 7 : (session.acknowledgedSignalID == session.signalID ? 3 : 0)
-        case .attention: return session.acknowledgedSignalID == session.signalID ? 3 : 1
-        case .completed: return 4
-        case .running: return 5
-        case .unknown: return 6
+        case .failed: return 0
+        case .attention: return 1
+        case .running: return 2
+        case .completed: return 3
+        case .unknown: return 4
         }
     }
 
@@ -373,6 +417,29 @@ final class AgentRadarStore: ObservableObject {
         sessions = sessions.filter { _, session in !isExpired(session) }
     }
 
+    private func recordHistory(
+        sessionID: String,
+        state: AgentRadarState,
+        kind: String?,
+        signalID: String,
+        occurredAt: Date
+    ) {
+        let eventID = "\(sessionID)|\(signalID)"
+        guard history[eventID] == nil else { return }
+        history[eventID] = AgentRadarHistoryEvent(
+            id: eventID,
+            sessionID: sessionID,
+            state: state,
+            kind: kind,
+            signalID: signalID,
+            occurredAt: occurredAt
+        )
+        if history.count > 100_000,
+           let oldestID = history.values.min(by: { $0.occurredAt < $1.occurredAt })?.id {
+            history.removeValue(forKey: oldestID)
+        }
+    }
+
     private func updateCount() {
         sessionCount = sessions.values.filter(isDisplayable).count
     }
@@ -380,7 +447,13 @@ final class AgentRadarStore: ObservableObject {
     private func saveArchive() {
         guard !archiveWritesBlocked else { return }
         let directory = archiveURL.deletingLastPathComponent()
-        let archive = AgentRadarArchive(sessions: Array(sessions.values))
+        let archive = AgentRadarArchive(
+            sessions: Array(sessions.values),
+            history: history.values.sorted {
+                if $0.occurredAt != $1.occurredAt { return $0.occurredAt < $1.occurredAt }
+                return $0.id < $1.id
+            }
+        )
         do {
             let data = try JSONEncoder().encode(archive)
             try AgentRadarArchiveValidator.validate(data)
